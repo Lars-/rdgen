@@ -333,6 +333,8 @@ jobs:
         run: |
           defaults write -g AppleLanguages -array nl-NL en-US
           defaults write -g AppleLocale nl_NL
+          sudo defaults write /Library/Preferences/.GlobalPreferences AppleLanguages -array nl-NL en-US
+          sudo defaults write /Library/Preferences/.GlobalPreferences AppleLocale nl_NL
           killall CoreServicesUIAgent 2>/dev/null || true
           killall SystemUIServer 2>/dev/null || true
           sleep 3
@@ -342,6 +344,8 @@ jobs:
         run: |
           shot() { if screencapture -x "$RUNNER_TEMP/shots/$1.png"; then echo "screenshot $1"; else echo "screenshot $1 failed"; fi; }
           limit() { perl -e 'alarm shift; exec @ARGV' "$@"; }
+          killall CoreServicesUIAgent 2>/dev/null || true
+          sleep 2
           # open waits while Gatekeeper asks, so do not wait for it
           open "$APPI" >/dev/null 2>&1 &
           sleep 12
@@ -349,7 +353,8 @@ jobs:
           pgrep -fl "hulp op afstand" || echo "app not running yet"
           # the dialog asks to confirm opening a downloaded app; accept it like the customer would
           limit 30 osascript -e 'tell application "System Events" to tell process "CoreServicesUIAgent" to get name of every button of window 1' 2>&1 || echo "could not read the dialog"
-          if ! limit 30 osascript -e 'tell application "System Events" to tell process "CoreServicesUIAgent" to click button "Open" of window 1' 2>&1; then
+          if ! limit 30 osascript -e 'tell application "System Events" to tell process "CoreServicesUIAgent" to click button "Open" of window 1' 2>&1 \
+            && ! limit 30 osascript -e 'tell application "System Events" to tell process "CoreServicesUIAgent" to click button "Openen" of window 1' 2>&1; then
             echo "could not click the dialog, removing quarantine instead"
             killall CoreServicesUIAgent 2>/dev/null || true
             xattr -dr com.apple.quarantine "$APPI" || true
