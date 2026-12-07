@@ -169,23 +169,20 @@ jobs:
             Get-WinEvent -LogName Application -MaxEvents 40 -ErrorAction SilentlyContinue | Where-Object { $_.ProviderName -match 'Application Error|Windows Error Reporting|Application Hang|SideBySide' } | Select-Object -First 4 | ForEach-Object { "event $($_.TimeCreated) $($_.ProviderName): $(($_.Message -split "`n" | Select-Object -First 6) -join ' | ')" }
           }
           function StartAsKlant($cred) {
-            New-Item -ItemType Directory -Force C:\Users\Public\out | Out-Null
-            icacls C:\Users\Public\out /grant 'Users:(OI)(CI)M' | Out-Null
+            # create the profile of klant, give the app Dutch as language there, then start the app
+            # in this desktop session as klant with PsExec (Start-Process -Credential gives a process
+            # without a usable profile folder here, so the app cannot unpack itself)
+            Start-Process -FilePath cmd.exe -ArgumentList '/c', 'exit' -Credential $cred -LoadUserProfile -WorkingDirectory C:\Users\Public -Wait
+            $d = "C:\Users\klant\AppData\Roaming\$env:APP_NAME\config"
+            New-Item -ItemType Directory -Force $d | Out-Null
+            Set-Content -Path (Join-Path $d "$($env:APP_NAME)_local.toml") -Value "[options]`nlang = 'nl'" -Encoding ascii
             icacls C:\t /grant 'Users:(OI)(CI)RX' /T | Out-Null
-            $p = Start-Process -FilePath C:\t\ljpc-hulp-op-afstand-windows.exe -Credential $cred -LoadUserProfile -WorkingDirectory C:\Users\Public\out -RedirectStandardOutput C:\Users\Public\out\stdout.txt -RedirectStandardError C:\Users\Public\out\stderr.txt -PassThru
-            Watch 16
-            if ($p.HasExited) { "started process exited with code $($p.ExitCode)" }
-            Get-Content C:\Users\Public\out\stdout.txt, C:\Users\Public\out\stderr.txt -ErrorAction SilentlyContinue | Where-Object { $_ -notmatch 'password' } | Select-Object -First 20
-            if (-not (Get-CimInstance Win32_Process | Where-Object { $_.CommandLine -match 'hulpopafstand' })) {
-              # second way in: PsExec starts the app in this desktop session as klant
-              Invoke-WebRequest -Uri https://download.sysinternals.com/files/PSTools.zip -OutFile C:\t\pstools.zip
-              Expand-Archive C:\t\pstools.zip -DestinationPath C:\t\pstools -Force
-              $plain = $cred.GetNetworkCredential().Password
-              $session = (Get-Process -Id $PID).SessionId
-              "starting with PsExec in session $session"
-              Start-Process -FilePath C:\t\pstools\PsExec64.exe -ArgumentList '-accepteula', '-nobanner', '-d', '-i', $session, '-u', 'klant', '-p', $plain, '-w', 'C:\Users\Public\out', 'C:\t\ljpc-hulp-op-afstand-windows.exe' -WindowStyle Hidden
-              Watch 16
-            }
+            Invoke-WebRequest -Uri https://download.sysinternals.com/files/PSTools.zip -OutFile C:\t\pstools.zip
+            Expand-Archive C:\t\pstools.zip -DestinationPath C:\t\pstools -Force
+            $plain = $cred.GetNetworkCredential().Password
+            $session = (Get-Process -Id $PID).SessionId
+            Start-Process -FilePath C:\t\pstools\PsExec64.exe -ArgumentList '-accepteula', '-nobanner', '-d', '-i', $session, '-u', 'klant', '-p', $plain, '-w', 'C:\Users\Public', 'C:\t\ljpc-hulp-op-afstand-windows.exe' -WindowStyle Hidden
+            Watch 20
           }
           function Logs {
             $dirs = @("C:\Users", "C:\Windows\System32\config\systemprofile\AppData\Roaming", "C:\Windows\ServiceProfiles\LocalService\AppData\Roaming")
