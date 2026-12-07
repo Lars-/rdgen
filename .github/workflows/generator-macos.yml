@@ -190,8 +190,10 @@ jobs:
           # Update Podfile - keep the target as 'Runner'
           sed -i '' -e 's/target '"'"'Runner'"'"' do/target '"'"'Runner'"'"' do/' ./flutter/macos/Podfile
 
-          find ./src/lang -name "*.rs" -exec sed -i '' -e 's|RustDesk|${{ env.appname }}|' {} \;
-          sed -i '' -e 's|RustDesk|${{ env.appname }}|' ./src/lang/nl.rs
+          # Translations are left as they are: translate() in src/lang.rs replaces
+          # "RustDesk" with the app-name from custom_.txt at runtime. That keeps the
+          # display name with its spaces (env.appname has them removed) and keeps
+          # the translation keys intact.
            
           sed -i '' -e 's|https://rustdesk.com|${{ env.urlLink }}|' ./build.py
           sed -i '' -e "s|launchUrl(Uri.parse('https://rustdesk.com'));|launchUrl(Uri.parse('${{ env.urlLink }}'));|" ./flutter/lib/common.dart

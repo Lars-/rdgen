@@ -208,7 +208,10 @@ jobs:
           # The in-app "Powered by" link is removed at runtime through
           # hide-powered-by-me=Y in custom_.txt (see generate_custom_client),
           # so the powered_by_me translations are left alone.
-          find ./src/lang -name "*.rs" -exec sed -i -e 's|RustDesk|${{ env.appname }}|' {} \;
+          # Translations are left as they are: translate() in src/lang.rs replaces
+          # "RustDesk" with the app-name from custom_.txt at runtime. That keeps the
+          # display name with its spaces (env.appname has them removed) and keeps
+          # the translation keys intact.
           sed -i -e 's|RustDesk|${{ env.appname }}|' ./res/msi/Package/License.rtf
           
       - name: fix registry if appname has a space
