@@ -304,6 +304,21 @@ jobs:
             "button '$name' not found"
             return $false
           }
+          function Signatures([string[]]$files) {
+            # Authenticode per file: status, publisher, issuer and the RFC 3161 time stamp
+            $signtool = Get-ChildItem 'C:\Program Files (x86)\Windows Kits\10\bin' -Recurse -Filter signtool.exe -ErrorAction SilentlyContinue | Where-Object { $_.DirectoryName -match '\\x64$' } | Sort-Object FullName | Select-Object -Last 1
+            $count = @{}
+            foreach ($f in $files) {
+              $s = Get-AuthenticodeSignature -LiteralPath $f
+              $count[[string]$s.Status] = 1 + [int]$count[[string]$s.Status]
+              $ts = ''
+              if ($signtool -and $s.Status -ne 'NotSigned') {
+                $ts = ((& $signtool.FullName verify /pa /v "$f" 2>&1 | Out-String) -split "`n" | Where-Object { $_ -match 'timestamped:' } | Select-Object -First 1) -replace '.*timestamped:\s*', ''
+              }
+              "{0}: {1} | publisher '{2}' | issuer '{3}' | time stamp '{4}' by '{5}'" -f $f, $s.Status, $s.SignerCertificate.Subject, $s.SignerCertificate.Issuer, $ts.Trim(), $s.TimeStamperCertificate.Subject
+            }
+            "summary: " + (($count.GetEnumerator() | ForEach-Object { "$($_.Key)=$($_.Value)" }) -join ', ')
+          }
           '@ | Set-Content C:\t\helpers.ps1
 
       - name: Machine
@@ -574,6 +589,20 @@ jobs:
             ShotWindows "windows-$tag-klant-verbonden" "$($env:APP_NAME).*--cm"
           } else { "no connection window found" }
           Logs
+
+      - name: Signatures
+        if: always() && (matrix.mode == 'admin' || matrix.mode == 'msi' || matrix.mode == 'install-button')
+        run: |
+          . C:\t\helpers.ps1
+          "== downloaded files"
+          Signatures @('C:\t\ljpc-hulp-op-afstand-windows.exe', 'C:\t\ljpc-hulp-op-afstand-windows.msi')
+          $dirs = @("C:\Program Files\$env:APP_NAME", "$env:LOCALAPPDATA\$($env:APP_NAME.ToLower())")
+          foreach ($d in $dirs) {
+            if (Test-Path $d) {
+              "== $d"
+              Signatures @(Get-ChildItem $d -File | Where-Object { $_.Extension -in '.exe', '.dll' } | ForEach-Object { $_.FullName })
+            }
+          }
 
       - name: Upload screenshots
         if: always()
