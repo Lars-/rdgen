@@ -342,7 +342,8 @@ jobs:
         run: |
           shot() { if screencapture -x "$RUNNER_TEMP/shots/$1.png"; then echo "screenshot $1"; else echo "screenshot $1 failed"; fi; }
           limit() { perl -e 'alarm shift; exec @ARGV' "$@"; }
-          open "$APPI"
+          # open waits while Gatekeeper asks, so do not wait for it
+          open "$APPI" >/dev/null 2>&1 &
           sleep 12
           shot "mac-${{ matrix.arch }}-eerste-keer-openen"
           pgrep -fl "hulp op afstand" || echo "app not running yet"
@@ -352,7 +353,7 @@ jobs:
             echo "could not click the dialog, removing quarantine instead"
             killall CoreServicesUIAgent 2>/dev/null || true
             xattr -dr com.apple.quarantine "$APPI" || true
-            open "$APPI" || true
+            open "$APPI" >/dev/null 2>&1 &
           fi
           sleep 20
           pgrep -fl "hulp op afstand" || echo "app not running"
@@ -364,13 +365,13 @@ jobs:
         timeout-minutes: 3
         run: |
           shot() { if screencapture -x "$RUNNER_TEMP/shots/$1.png"; then echo "screenshot $1"; else echo "screenshot $1 failed"; fi; }
-          open "x-apple.systempreferences:com.apple.settings.PrivacySecurity.extension?Privacy_ScreenCapture"
+          open "x-apple.systempreferences:com.apple.settings.PrivacySecurity.extension?Privacy_ScreenCapture" >/dev/null 2>&1 &
           sleep 8
           shot "mac-${{ matrix.arch }}-instellingen-schermopname"
-          open "x-apple.systempreferences:com.apple.settings.PrivacySecurity.extension?Privacy_Accessibility"
+          open "x-apple.systempreferences:com.apple.settings.PrivacySecurity.extension?Privacy_Accessibility" >/dev/null 2>&1 &
           sleep 6
           shot "mac-${{ matrix.arch }}-instellingen-toegankelijkheid"
-          open "x-apple.systempreferences:com.apple.settings.PrivacySecurity.extension"
+          open "x-apple.systempreferences:com.apple.settings.PrivacySecurity.extension" >/dev/null 2>&1 &
           sleep 6
           shot "mac-${{ matrix.arch }}-instellingen-privacy"
 
