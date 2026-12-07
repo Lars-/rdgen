@@ -1,0 +1,322 @@
+name: LJPc verify client
+run-name: LJPc verify client
+# Starts a built client on GitHub-hosted Windows and macOS machines, reports how it runs
+# and takes screenshots. Uses no secrets; everything it downloads is a public test file.
+on:
+  workflow_dispatch:
+    inputs:
+      base_url:
+        description: 'URL of the folder with the test files (ljpc-hulp-op-afstand-*.exe/.msi/.dmg)'
+        required: true
+        type: string
+      windows:
+        description: 'test Windows'
+        type: boolean
+        default: true
+      macos:
+        description: 'test macOS'
+        type: boolean
+        default: true
+
+permissions:
+  contents: read
+
+env:
+  BASE_URL: ${{ inputs.base_url }}
+  APP_NAME: "LJPc hulp op afstand"
+
+jobs:
+  windows:
+    if: inputs.windows
+    name: windows-${{ matrix.mode }}
+    runs-on: windows-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        mode: [admin, limited, msi, silent-install, smartscreen]
+    defaults:
+      run:
+        shell: pwsh
+    steps:
+      - name: Helpers
+        run: |
+          New-Item -ItemType Directory -Force C:\t, C:\shots | Out-Null
+          @'
+          Add-Type -AssemblyName System.Windows.Forms, System.Drawing
+          Add-Type -TypeDefinition @"
+          using System;
+          using System.Runtime.InteropServices;
+          public static class Ljpc {
+            [DllImport("kernel32.dll", SetLastError=true)] static extern IntPtr OpenProcess(uint a, bool b, int pid);
+            [DllImport("advapi32.dll", SetLastError=true)] static extern bool OpenProcessToken(IntPtr h, uint acc, out IntPtr t);
+            [DllImport("advapi32.dll", SetLastError=true)] static extern bool GetTokenInformation(IntPtr t, int cls, out int info, int len, out int ret);
+            [DllImport("kernel32.dll")] static extern bool CloseHandle(IntPtr h);
+            [DllImport("user32.dll")] public static extern bool SetForegroundWindow(IntPtr h);
+            public static string Elevated(int pid) {
+              IntPtr p = OpenProcess(0x1000, false, pid); if (p == IntPtr.Zero) return "?";
+              IntPtr t; if (!OpenProcessToken(p, 0x0008, out t)) { CloseHandle(p); return "?"; }
+              int e; int r; bool ok = GetTokenInformation(t, 20, out e, 4, out r);
+              CloseHandle(t); CloseHandle(p); return ok ? (e != 0 ? "elevated" : "not-elevated") : "?";
+            }
+          }
+          "@
+          function Shot([string]$name) {
+            try {
+              $b = [System.Windows.Forms.SystemInformation]::VirtualScreen
+              $bmp = New-Object System.Drawing.Bitmap $b.Width, $b.Height
+              $g = [System.Drawing.Graphics]::FromImage($bmp)
+              $g.CopyFromScreen($b.Left, $b.Top, 0, 0, $bmp.Size)
+              $bmp.Save("C:\shots\$name.png", [System.Drawing.Imaging.ImageFormat]::Png)
+              $g.Dispose(); $bmp.Dispose()
+              Write-Host "screenshot $name ($($b.Width)x$($b.Height))"
+            } catch { Write-Host "screenshot $name failed: $_" }
+          }
+          function Procs {
+            Get-CimInstance Win32_Process | Where-Object { $_.Name -match 'ljpc|hulp|rustdesk' -or $_.CommandLine -match 'hulp op afstand|hulpopafstand' } | ForEach-Object {
+              $o = Invoke-CimMethod -InputObject $_ -MethodName GetOwner
+              $cmd = ($_.CommandLine -replace '--portable-service-shmem-name=\S+', '--portable-service-shmem-name=...')
+              "{0,6} ppid={1,6} session={2} owner={3}\{4} {5} | {6}" -f $_.ProcessId, $_.ParentProcessId, $_.SessionId, $o.Domain, $o.User, [Ljpc]::Elevated($_.ProcessId), $cmd
+            }
+          }
+          function Logs {
+            $dirs = @("$env:APPDATA", "C:\Windows\System32\config\systemprofile\AppData\Roaming", "C:\Windows\ServiceProfiles\LocalService\AppData\Roaming")
+            foreach ($d in $dirs) {
+              Get-ChildItem -Path $d -Filter *.log -Recurse -ErrorAction SilentlyContinue | Where-Object { $_.FullName -match 'hulp|LJPc' } | ForEach-Object {
+                Write-Host "== $($_.FullName)"
+                Get-Content $_.FullName -ErrorAction SilentlyContinue | Where-Object { $_ -match 'portable|elevat|uac|run_as_system|Failed|error|register|rendezvous|install|service' -and $_ -notmatch 'password|key=' } | Select-Object -First 60
+              }
+            }
+          }
+          '@ | Set-Content C:\t\helpers.ps1
+
+      - name: Machine
+        run: |
+          . C:\t\helpers.ps1
+          Get-ComputerInfo -Property OsName, OsVersion, OsBuildNumber | Format-List
+          $lua = Get-ItemProperty 'HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\Policies\System'
+          "EnableLUA=$($lua.EnableLUA) ConsentPromptBehaviorAdmin=$($lua.ConsentPromptBehaviorAdmin) PromptOnSecureDesktop=$($lua.PromptOnSecureDesktop)"
+          "this shell: pid $PID session $((Get-Process -Id $PID).SessionId) $([Ljpc]::Elevated($PID)) user $env:USERNAME"
+          [System.Windows.Forms.SystemInformation]::VirtualScreen
+          Get-Culture | Select-Object Name
+          try { Get-WinUILanguageOverride } catch { "Get-WinUILanguageOverride: $_" }
+
+      - name: Download
+        run: |
+          foreach ($f in 'ljpc-hulp-op-afstand-windows.exe', 'ljpc-hulp-op-afstand-windows.msi') {
+            Invoke-WebRequest -Uri "$env:BASE_URL/$f" -OutFile "C:\t\$f"
+            $h = Get-FileHash "C:\t\$f" -Algorithm SHA256
+            "{0} {1} bytes sha256 {2}" -f $f, (Get-Item "C:\t\$f").Length, $h.Hash.ToLower()
+          }
+          $v = (Get-Item C:\t\ljpc-hulp-op-afstand-windows.exe).VersionInfo
+          "exe: FileDescription='$($v.FileDescription)' ProductName='$($v.ProductName)' CompanyName='$($v.CompanyName)' FileVersion='$($v.FileVersion)'"
+          "exe signature: $((Get-AuthenticodeSignature C:\t\ljpc-hulp-op-afstand-windows.exe).Status)"
+          "msi signature: $((Get-AuthenticodeSignature C:\t\ljpc-hulp-op-afstand-windows.msi).Status)"
+
+      - name: Dutch
+        run: |
+          try { Set-Culture nl-NL } catch { "Set-Culture: $_" }
+          try { Set-WinUILanguageOverride -Language nl-NL } catch { "Set-WinUILanguageOverride: $_" }
+          foreach ($n in $env:APP_NAME, 'LJPchulpopafstand') {
+            $d = Join-Path $env:APPDATA "$n\config"
+            New-Item -ItemType Directory -Force $d | Out-Null
+            Set-Content -Path (Join-Path $d "${n}_local.toml") -Value "[options]`nlang = 'nl'" -Encoding ascii
+          }
+
+      - name: Start as administrator
+        if: matrix.mode == 'admin'
+        run: |
+          . C:\t\helpers.ps1
+          Start-Process -FilePath C:\t\ljpc-hulp-op-afstand-windows.exe
+          Start-Sleep -Seconds 40
+          Procs
+          Shot "windows-admin-hoofdvenster"
+          Start-Sleep -Seconds 20
+          Procs
+          Shot "windows-admin-hoofdvenster-later"
+          Logs
+
+      - name: Start with a limited token
+        if: matrix.mode == 'limited'
+        run: |
+          . C:\t\helpers.ps1
+          # Basic-user token: what a customer without admin rights (or who says no to UAC) runs with
+          Start-Process -FilePath runas.exe -ArgumentList '/trustlevel:0x20000', '"C:\t\ljpc-hulp-op-afstand-windows.exe"'
+          Start-Sleep -Seconds 40
+          Procs
+          Shot "windows-beperkt-hoofdvenster"
+          Start-Sleep -Seconds 20
+          Procs
+          Logs
+
+      - name: Install the msi
+        if: matrix.mode == 'msi'
+        run: |
+          . C:\t\helpers.ps1
+          $p = Start-Process msiexec.exe -ArgumentList '/i', 'C:\t\ljpc-hulp-op-afstand-windows.msi', '/qn', '/l*v', 'C:\t\msi.log' -Wait -PassThru
+          "msiexec exit code: $($p.ExitCode)"
+          Get-Content C:\t\msi.log | Select-String -Pattern 'Return value 3|error|Product:|Installation success|installed successfully' | Select-Object -First 40
+          Get-Service | Where-Object { $_.Name -match 'ljpc|hulp|rustdesk' -or $_.DisplayName -match 'ljpc|hulp|rustdesk' } | Format-Table Name, DisplayName, Status, StartType -AutoSize
+          Get-CimInstance Win32_Service | Where-Object { $_.Name -match 'ljpc|hulp|rustdesk' } | Select-Object Name, StartName, PathName | Format-List
+          Get-ChildItem 'C:\Program Files' | Where-Object { $_.Name -match 'ljpc|hulp|rustdesk' } | ForEach-Object { $_.FullName; Get-ChildItem $_.FullName -Filter *.exe | Select-Object -ExpandProperty Name }
+          Get-ChildItem 'HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall' | Where-Object { $_.PSChildName -match 'ljpc|hulp|rustdesk' -or (Get-ItemProperty $_.PSPath).DisplayName -match 'ljpc|hulp|rustdesk' } | ForEach-Object { $_.PSChildName; Get-ItemProperty $_.PSPath | Select-Object DisplayName, DisplayVersion, InstallLocation | Format-List }
+          Start-Sleep -Seconds 20
+          Procs
+          Shot "windows-msi-na-installatie"
+          $exe = Get-ChildItem 'C:\Program Files' -Recurse -Filter *.exe -ErrorAction SilentlyContinue | Where-Object { $_.DirectoryName -match 'ljpc|hulp' -and $_.Name -notmatch 'broker|uninst' } | Select-Object -First 1
+          if ($exe) {
+            "starting $($exe.FullName)"
+            Start-Process -FilePath $exe.FullName
+            Start-Sleep -Seconds 30
+            Procs
+            Shot "windows-msi-hoofdvenster"
+          }
+          Logs
+
+      - name: Install from the exe
+        if: matrix.mode == 'silent-install'
+        run: |
+          . C:\t\helpers.ps1
+          $p = Start-Process -FilePath C:\t\ljpc-hulp-op-afstand-windows.exe -ArgumentList '--silent-install' -RedirectStandardOutput C:\t\out.txt -RedirectStandardError C:\t\err.txt -PassThru
+          $p | Wait-Process -Timeout 180 -ErrorAction SilentlyContinue
+          "exit: $($p.HasExited) $($p.ExitCode)"
+          Get-Content C:\t\out.txt, C:\t\err.txt -ErrorAction SilentlyContinue | Where-Object { $_ -notmatch 'password' }
+          Shot "windows-exe-installeren"
+          Get-Service | Where-Object { $_.Name -match 'ljpc|hulp|rustdesk' -or $_.DisplayName -match 'ljpc|hulp|rustdesk' } | Format-Table Name, DisplayName, Status -AutoSize
+          Procs
+          Logs
+
+      - name: Start like a downloaded file
+        if: matrix.mode == 'smartscreen'
+        run: |
+          . C:\t\helpers.ps1
+          Set-Content -Path C:\t\ljpc-hulp-op-afstand-windows.exe -Stream Zone.Identifier -Value "[ZoneTransfer]`r`nZoneId=3`r`nHostUrl=https://resources.ljpc.network/hulp-op-afstand/ljpc-hulp-op-afstand-windows.exe"
+          Get-MpPreference -ErrorAction SilentlyContinue | Select-Object -Property EnableNetworkProtection
+          Get-ItemProperty 'HKLM:\SOFTWARE\Policies\Microsoft\Windows\System' -ErrorAction SilentlyContinue | Select-Object EnableSmartScreen
+          Start-Process explorer.exe -ArgumentList 'C:\t\ljpc-hulp-op-afstand-windows.exe'
+          Start-Sleep -Seconds 25
+          Shot "windows-gedownload-starten"
+          Procs
+
+      - name: Upload screenshots
+        if: always()
+        uses: actions/upload-artifact@v7
+        with:
+          name: shots-windows-${{ matrix.mode }}
+          path: C:\shots\*.png
+          retention-days: 1
+          if-no-files-found: ignore
+
+  macos:
+    if: inputs.macos
+    name: macos-${{ matrix.arch }}
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { os: macos-15, arch: arm64, file: ljpc-hulp-op-afstand-mac-apple-silicon.dmg }
+          - { os: macos-15-intel, arch: x86_64, file: ljpc-hulp-op-afstand-mac-intel.dmg }
+    steps:
+      - name: Machine
+        run: |
+          sw_vers; uname -m; spctl --status || true
+          system_profiler SPDisplaysDataType | grep -i resolution || true
+          mkdir -p "$RUNNER_TEMP/shots"
+
+      - name: Download like a browser
+        run: |
+          cd "$RUNNER_TEMP"
+          curl -sSfL -o "${{ matrix.file }}" "$BASE_URL/${{ matrix.file }}"
+          ls -l "${{ matrix.file }}"; shasum -a 256 "${{ matrix.file }}"
+          # what Safari or Chrome adds to a download
+          xattr -w com.apple.quarantine "0081;$(printf %x "$(date +%s)");Safari;$(uuidgen)" "${{ matrix.file }}"
+
+      - name: Gatekeeper on the dmg
+        run: |
+          cd "$RUNNER_TEMP"
+          spctl -a -vv -t open --context context:primary-signature "${{ matrix.file }}" 2>&1 || echo "spctl dmg: FAILED"
+          codesign -dv --verbose=4 "${{ matrix.file }}" 2>&1 | grep -E 'Authority|TeamIdentifier|Timestamp|Format' || true
+          xcrun stapler validate "${{ matrix.file }}" 2>&1 || echo "stapler: FAILED"
+
+      - name: Copy the app to Applications
+        run: |
+          cd "$RUNNER_TEMP"
+          MNT=$(hdiutil attach -nobrowse -readonly "${{ matrix.file }}" | awk -F'\t' '/\/Volumes\// {print $NF}' | tail -n1)
+          echo "mounted at $MNT"; ls -la "$MNT"
+          APP=$(find "$MNT" -maxdepth 1 -name '*.app' | head -n1)
+          ditto "$APP" "/Applications/$(basename "$APP")"
+          hdiutil detach "$MNT" -quiet || true
+          APPI="/Applications/$(basename "$APP")"
+          echo "APPI=$APPI" >> "$GITHUB_ENV"
+          xattr -w com.apple.quarantine "0081;$(printf %x "$(date +%s)");Safari;$(uuidgen)" "$APPI"
+          plutil -p "$APPI/Contents/Info.plist" | grep -E 'CFBundle(Name|DisplayName|Executable|Identifier|ShortVersionString)'
+          ls -la "$APPI/Contents/MacOS" "$APPI/Contents/Resources" | head -40
+
+      - name: Gatekeeper on the app
+        run: |
+          spctl -a -vv "$APPI" 2>&1 || echo "spctl app: FAILED"
+          codesign -dv --verbose=4 "$APPI" 2>&1 | grep -E 'Executable|Identifier|Authority|TeamIdentifier|Timestamp|Runtime|flags' || true
+          codesign --verify --deep --strict --verbose=2 "$APPI" 2>&1 || echo "codesign verify: FAILED"
+          codesign -d --entitlements - --xml "$APPI" 2>/dev/null | plutil -p - || true
+          xcrun stapler validate "$APPI" 2>&1 || true
+
+      - name: Dutch
+        run: |
+          defaults write -g AppleLanguages -array nl-NL en-US
+          defaults write -g AppleLocale nl_NL
+          killall CoreServicesUIAgent 2>/dev/null || true
+          killall SystemUIServer 2>/dev/null || true
+          sleep 3
+
+      - name: First start
+        run: |
+          shot() { if screencapture -x "$RUNNER_TEMP/shots/$1.png"; then echo "screenshot $1"; else echo "screenshot $1 failed"; fi; }
+          open "$APPI"
+          sleep 12
+          shot "mac-${{ matrix.arch }}-eerste-keer-openen"
+          pgrep -fl "hulp op afstand" || echo "app not running yet"
+          # the dialog asks to confirm opening a downloaded app; accept it like the customer would
+          osascript -e 'tell application "System Events" to tell process "CoreServicesUIAgent" to get name of every button of window 1' 2>&1 || true
+          if ! osascript -e 'tell application "System Events" to tell process "CoreServicesUIAgent" to click button "Open" of window 1' 2>&1; then
+            if ! osascript -e 'tell application "System Events" to tell process "CoreServicesUIAgent" to click button 2 of window 1' 2>&1; then
+              echo "could not click the dialog, removing quarantine instead"
+              killall CoreServicesUIAgent 2>/dev/null || true
+              xattr -dr com.apple.quarantine "$APPI" || true
+              open "$APPI" || true
+            fi
+          fi
+          sleep 20
+          pgrep -fl "hulp op afstand" || echo "app not running"
+          shot "mac-${{ matrix.arch }}-hoofdvenster"
+          sleep 15
+          shot "mac-${{ matrix.arch }}-hoofdvenster-later"
+
+      - name: Privacy settings
+        run: |
+          shot() { if screencapture -x "$RUNNER_TEMP/shots/$1.png"; then echo "screenshot $1"; else echo "screenshot $1 failed"; fi; }
+          open "x-apple.systempreferences:com.apple.settings.PrivacySecurity.extension?Privacy_ScreenCapture"
+          sleep 8
+          shot "mac-${{ matrix.arch }}-instellingen-schermopname"
+          open "x-apple.systempreferences:com.apple.settings.PrivacySecurity.extension?Privacy_Accessibility"
+          sleep 6
+          shot "mac-${{ matrix.arch }}-instellingen-toegankelijkheid"
+          open "x-apple.systempreferences:com.apple.settings.PrivacySecurity.extension"
+          sleep 6
+          shot "mac-${{ matrix.arch }}-instellingen-privacy"
+
+      - name: Logs
+        if: always()
+        run: |
+          pgrep -fl "hulp op afstand" || true
+          find "$HOME/Library/Logs" -path '*hulp*' -name '*.log' 2>/dev/null | while read -r f; do
+            echo "== $f"; grep -Ei 'permission|screen|accessib|Failed|error|register|rendezvous' "$f" | grep -viE 'password|key=' | head -40
+          done
+
+      - name: Upload screenshots
+        if: always()
+        uses: actions/upload-artifact@v7
+        with:
+          name: shots-macos-${{ matrix.arch }}
+          path: ${{ runner.temp }}/shots/*.png
+          retention-days: 1
+          if-no-files-found: ignore
