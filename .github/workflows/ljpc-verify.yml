@@ -168,6 +168,25 @@ jobs:
             }
             Get-WinEvent -LogName Application -MaxEvents 40 -ErrorAction SilentlyContinue | Where-Object { $_.ProviderName -match 'Application Error|Windows Error Reporting|Application Hang|SideBySide' } | Select-Object -First 4 | ForEach-Object { "event $($_.TimeCreated) $($_.ProviderName): $(($_.Message -split "`n" | Select-Object -First 6) -join ' | ')" }
           }
+          function StartAsKlant($cred) {
+            New-Item -ItemType Directory -Force C:\Users\Public\out | Out-Null
+            icacls C:\Users\Public\out /grant 'Users:(OI)(CI)M' | Out-Null
+            icacls C:\t /grant 'Users:(OI)(CI)RX' /T | Out-Null
+            $p = Start-Process -FilePath C:\t\ljpc-hulp-op-afstand-windows.exe -Credential $cred -LoadUserProfile -WorkingDirectory C:\Users\Public\out -RedirectStandardOutput C:\Users\Public\out\stdout.txt -RedirectStandardError C:\Users\Public\out\stderr.txt -PassThru
+            Watch 16
+            if ($p.HasExited) { "started process exited with code $($p.ExitCode)" }
+            Get-Content C:\Users\Public\out\stdout.txt, C:\Users\Public\out\stderr.txt -ErrorAction SilentlyContinue | Where-Object { $_ -notmatch 'password' } | Select-Object -First 20
+            if (-not (Get-CimInstance Win32_Process | Where-Object { $_.CommandLine -match 'hulpopafstand' })) {
+              # second way in: PsExec starts the app in this desktop session as klant
+              Invoke-WebRequest -Uri https://download.sysinternals.com/files/PSTools.zip -OutFile C:\t\pstools.zip
+              Expand-Archive C:\t\pstools.zip -DestinationPath C:\t\pstools -Force
+              $plain = $cred.GetNetworkCredential().Password
+              $session = (Get-Process -Id $PID).SessionId
+              "starting with PsExec in session $session"
+              Start-Process -FilePath C:\t\pstools\PsExec64.exe -ArgumentList '-accepteula', '-nobanner', '-d', '-i', $session, '-u', 'klant', '-p', $plain, '-w', 'C:\Users\Public\out', 'C:\t\ljpc-hulp-op-afstand-windows.exe' -WindowStyle Hidden
+              Watch 16
+            }
+          }
           function Logs {
             $dirs = @("C:\Users", "C:\Windows\System32\config\systemprofile\AppData\Roaming", "C:\Windows\ServiceProfiles\LocalService\AppData\Roaming")
             foreach ($d in $dirs) {
@@ -237,9 +256,7 @@ jobs:
           Set-ItemProperty 'HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\Policies\System' -Name ConsentPromptBehaviorUser -Value 3
           Set-ItemProperty 'HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\Policies\System' -Name PromptOnSecureDesktop -Value 0
           $cred = NewKlant
-          $p = Start-Process -FilePath C:\t\ljpc-hulp-op-afstand-windows.exe -Credential $cred -LoadUserProfile -WorkingDirectory C:\t -PassThru
-          Watch 24
-          Get-ChildItem 'C:\Users\klant\AppData\Local' -Force -ErrorAction SilentlyContinue | Select-Object -ExpandProperty Name
+          StartAsKlant $cred
           Get-ChildItem 'C:\Users\klant\AppData\Local\ljpchulpopafstand' -ErrorAction SilentlyContinue | Select-Object -First 12 -ExpandProperty Name
           Procs
           "consent.exe running: $([bool](Get-Process consent -ErrorAction SilentlyContinue))"
@@ -248,7 +265,6 @@ jobs:
           taskkill /f /im consent.exe 2>&1
           Start-Sleep -Seconds 30
           Procs
-          if ($p.HasExited) { "started process exited with code $($p.ExitCode)" }
           Shot "windows-standaardgebruiker-scherm"
           ShotWindows "windows-standaardgebruiker"
           Logs
@@ -318,7 +334,7 @@ jobs:
             # no administrator rights: Windows refuses the elevation request at once
             Set-ItemProperty 'HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\Policies\System' -Name ConsentPromptBehaviorUser -Value 0
             $cred = NewKlant
-            Start-Process -FilePath C:\t\ljpc-hulp-op-afstand-windows.exe -Credential $cred -LoadUserProfile -WorkingDirectory C:\t
+            StartAsKlant $cred
           } else {
             Start-Process explorer.exe -ArgumentList 'C:\t\ljpc-hulp-op-afstand-windows.exe'
           }
