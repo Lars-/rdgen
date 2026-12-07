@@ -21,14 +21,15 @@ on:
       windows_modes:
         description: 'Windows modes as a JSON list'
         type: string
-        default: '["admin", "standard-user", "msi", "silent-install", "smartscreen", "connect-admin", "connect-standard"]'
+        default: '["admin", "standard-user", "msi", "silent-install", "install-button", "smartscreen", "connect-admin", "connect-standard", "msi-over-149", "msi-over-154"]'
 
 permissions:
   contents: read
 
 env:
   BASE_URL: ${{ inputs.base_url }}
-  APP_NAME: "LJPc hulp op afstand"
+  APP_NAME: "LJPc-hulp-op-afstand"
+  APP_PATTERN: "hulp-op-afstand|hulp op afstand|hulpopafstand|hulp_op_afstand"
   RS_HOST: rustdesk.ljpc.network
 
 jobs:
@@ -72,6 +73,43 @@ jobs:
             [DllImport("advapi32.dll")] static extern uint SetSecurityInfo(IntPtr h, int t, uint si, IntPtr o, IntPtr g, IntPtr d, IntPtr s);
             [DllImport("user32.dll")] static extern bool SetCursorPos(int x, int y);
             [DllImport("user32.dll")] static extern void mouse_event(uint f, uint dx, uint dy, uint d, IntPtr e);
+            [DllImport("user32.dll")] static extern bool IsIconic(IntPtr h);
+            [DllImport("user32.dll")] static extern bool ShowWindow(IntPtr h, int c);
+            [DllImport("user32.dll")] static extern bool SetForegroundWindow(IntPtr h);
+            // bring minimised windows of these processes back, like clicking them in the taskbar
+            public static int Restore(int[] pids) {
+              int n = 0;
+              var set = new HashSet<int>(pids);
+              EnumWindows((h, l) => {
+                int pid; GetWindowThreadProcessId(h, out pid);
+                if (set.Contains(pid) && IsWindowVisible(h) && IsIconic(h)) { ShowWindow(h, 9); SetForegroundWindow(h); n++; }
+                return true; }, IntPtr.Zero);
+              return n;
+            }
+            // centre of the lowest button-like bar in a BGRA screenshot: rows with a run of at least
+            // 100 matching pixels; mode 0 = white outline on the pink card, mode 1 = filled accent blue
+            public static int[] FindBar(byte[] px, int stride, int w, int h, int mode) {
+              int bottom = -1, top = -1, x1 = 0, x2 = 0;
+              for (int y = h - 1; y >= 0; y--) {
+                int o = y * stride;
+                bool rowOk = true;
+                if (mode == 0) { int pb = px[o + 24], pg = px[o + 25], pr = px[o + 26]; rowOk = pr > 190 && pg < 150 && pb > 90; }
+                int best = 0, bs = 0, run = 0, st = 0;
+                if (rowOk) {
+                  for (int x = 0; x < w; x++) {
+                    int i = o + x * 4; int b = px[i], g = px[i + 1], r = px[i + 2];
+                    bool m = mode == 0 ? (r > 235 && g > 235 && b > 235) : (b > 200 && r < 60 && g > 80 && g < 150);
+                    if (m) { if (run == 0) st = x; run++; if (run > best) { best = run; bs = st; } } else run = 0;
+                  }
+                }
+                if (best >= 100) {
+                  if (bottom < 0) { bottom = y; x1 = bs; x2 = bs + best; }
+                  top = y;
+                } else if (bottom >= 0 && bottom - y > 70) break;
+              }
+              if (bottom < 0) return null;
+              return new int[] { (x1 + x2) / 2, (top + bottom) / 2 };
+            }
             // a process started with other credentials needs access to this desktop to show a window
             public static string OpenDesktopToAll() {
               IntPtr ws = OpenWindowStation("winsta0", false, 0x00060000);
@@ -116,7 +154,7 @@ jobs:
               Write-Host "screenshot $name ($($b.Width)x$($b.Height))"
             } catch { Write-Host "screenshot $name failed: $_" }
           }
-          function AppWindows([string]$pattern = 'hulp op afstand|hulpopafstand') {
+          function AppWindows([string]$pattern = $env:APP_PATTERN) {
             $procs = @(Get-CimInstance Win32_Process | Where-Object { $_.CommandLine -match $pattern })
             if ($procs.Count -eq 0) { return @() }
             foreach ($w in [Ljpc]::Windows(@($procs | ForEach-Object { [int]$_.ProcessId }))) {
@@ -124,7 +162,7 @@ jobs:
               [pscustomobject]@{ L = $w[0]; T = $w[1]; W = $w[2]; H = $w[3]; Pid = $w[4]; Cm = ($cmd -match '--cm') }
             }
           }
-          function ShotWindows([string]$name, [string]$pattern = 'hulp op afstand|hulpopafstand') {
+          function ShotWindows([string]$name, [string]$pattern = $env:APP_PATTERN) {
             $pids = @(Get-CimInstance Win32_Process | Where-Object { $_.CommandLine -match $pattern } | ForEach-Object { [int]$_.ProcessId })
             if ($pids.Count -eq 0) { Write-Host "no app process for $name"; return }
             $i = 0
@@ -142,9 +180,9 @@ jobs:
             }
           }
           function Procs {
-            Get-CimInstance Win32_Process | Where-Object { $_.Name -match 'ljpc|hulp|rustdesk' -or $_.CommandLine -match 'hulp op afstand|hulpopafstand' } | ForEach-Object {
+            Get-CimInstance Win32_Process | Where-Object { $_.Name -match 'ljpc|hulp|rustdesk' -or $_.CommandLine -match $env:APP_PATTERN } | ForEach-Object {
               $o = Invoke-CimMethod -InputObject $_ -MethodName GetOwner
-              $cmd = ($_.CommandLine -replace '--portable-service-shmem-name=\S+', '--portable-service-shmem-name=...')
+              $cmd = ($_.CommandLine -replace '--portable-service-shmem-name=\S+', '--portable-service-shmem-name=...' -replace '(\s-p\s+)\S+', '$1...')
               "{0,6} ppid={1,6} session={2} owner={3}\{4} {5} | {6}" -f $_.ProcessId, $_.ParentProcessId, $_.SessionId, $o.Domain, $o.User, [Ljpc]::Elevated($_.ProcessId), $cmd
             }
           }
@@ -163,12 +201,12 @@ jobs:
             # which app processes run in the first seconds after a start, and what crashed
             for ($i = 2; $i -le $seconds; $i += 2) {
               Start-Sleep -Seconds 2
-              $ps = Get-CimInstance Win32_Process | Where-Object { $_.Name -match 'hulp|ljpc|consent' -or $_.CommandLine -match 'hulpopafstand|hulp-op-afstand' }
+              $ps = Get-CimInstance Win32_Process | Where-Object { $_.Name -match 'hulp|ljpc|consent' -or $_.CommandLine -match $env:APP_PATTERN }
               "t+${i}s: " + (($ps | ForEach-Object { "$($_.ProcessId) $($_.Name)" }) -join ', ')
             }
             Get-WinEvent -LogName Application -MaxEvents 40 -ErrorAction SilentlyContinue | Where-Object { $_.ProviderName -match 'Application Error|Windows Error Reporting|Application Hang|SideBySide' } | Select-Object -First 4 | ForEach-Object { "event $($_.TimeCreated) $($_.ProviderName): $(($_.Message -split "`n" | Select-Object -First 6) -join ' | ')" }
           }
-          function StartAsKlant($cred) {
+          function StartAsKlant($cred, [string]$exe = 'C:\t\ljpc-hulp-op-afstand-windows.exe') {
             # create the profile of klant, give the app Dutch as language there, then start the app
             # in this desktop session as klant with PsExec (Start-Process -Credential gives a process
             # without a usable profile folder here, so the app cannot unpack itself)
@@ -181,7 +219,7 @@ jobs:
             Expand-Archive C:\t\pstools.zip -DestinationPath C:\t\pstools -Force
             $plain = $cred.GetNetworkCredential().Password
             $session = (Get-Process -Id $PID).SessionId
-            Start-Process -FilePath C:\t\pstools\PsExec64.exe -ArgumentList '-accepteula', '-nobanner', '-d', '-i', $session, '-u', 'klant', '-p', $plain, '-w', 'C:\Users\Public', 'C:\t\ljpc-hulp-op-afstand-windows.exe' -WindowStyle Hidden
+            Start-Process -FilePath C:\t\pstools\PsExec64.exe -ArgumentList '-accepteula', '-nobanner', '-d', '-i', $session, '-u', 'klant', '-p', $plain, '-w', 'C:\Users\Public', "`"$exe`"" -WindowStyle Hidden
             Watch 20
           }
           function Logs {
@@ -192,6 +230,79 @@ jobs:
                 Get-Content $_.FullName -ErrorAction SilentlyContinue | Where-Object { $_ -match 'portable|elevat|uac|run_as_system|Failed|error|register|rendezvous|install|service' -and $_ -notmatch 'password|key=' } | Select-Object -First 60
               }
             }
+          }
+          function InstallState {
+            # what an installation left behind: services, program folders, uninstall entries, shortcuts
+            Get-CimInstance Win32_Service | Where-Object { $_.Name -match 'ljpc|hulp|rustdesk' -or $_.DisplayName -match 'ljpc|hulp|rustdesk' } | ForEach-Object {
+              "service {0} '{1}' state={2} start={3} account={4} | {5}" -f $_.Name, $_.DisplayName, $_.State, $_.StartMode, $_.StartName, $_.PathName
+            }
+            Get-ChildItem 'C:\Program Files', 'C:\Program Files (x86)' -ErrorAction SilentlyContinue | Where-Object { $_.Name -match 'ljpc|hulp|rustdesk' } | ForEach-Object {
+              "folder $($_.FullName): " + ((Get-ChildItem $_.FullName -Filter *.exe | Select-Object -ExpandProperty Name) -join ', ')
+            }
+            foreach ($root in 'HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall', 'HKLM:\SOFTWARE\WOW6432Node\Microsoft\Windows\CurrentVersion\Uninstall') {
+              Get-ChildItem $root -ErrorAction SilentlyContinue | ForEach-Object {
+                $p = Get-ItemProperty $_.PSPath
+                if ($_.PSChildName -match 'ljpc|hulp|rustdesk' -or $p.DisplayName -match 'ljpc|hulp|rustdesk') {
+                  "uninstall entry {0}: name='{1}' version={2} location='{3}'" -f $_.PSChildName, $p.DisplayName, $p.DisplayVersion, $p.InstallLocation
+                }
+              }
+            }
+            Get-ChildItem 'C:\Users\Public\Desktop', "$env:USERPROFILE\Desktop", 'C:\ProgramData\Microsoft\Windows\Start Menu\Programs', "$env:APPDATA\Microsoft\Windows\Start Menu\Programs" -Recurse -Filter *.lnk -ErrorAction SilentlyContinue | Where-Object { $_.Name -match 'ljpc|hulp|rustdesk' } | ForEach-Object { "shortcut $($_.FullName)" }
+          }
+          function MsiInstall([string]$msi, [string]$log) {
+            $p = Start-Process msiexec.exe -ArgumentList '/i', "`"$msi`"", '/qn', '/l*v', "`"$log`"" -PassThru
+            if (-not $p.WaitForExit(600000)) { "msiexec still running after 10 minutes" }
+            "msiexec $(Split-Path $msi -Leaf) exit code: $($p.ExitCode)"
+            Get-Content $log | Select-String -Pattern 'Return value 3|error 1|Product:|Installation success|installed successfully|completed successfully|Windows Installer removed|RemoveExistingProducts|FindRelatedProducts' | Select-Object -First 30
+          }
+          function FindBarCenter($win, [int]$mode) {
+            $bmp = New-Object System.Drawing.Bitmap $win.W, $win.H
+            $g = [System.Drawing.Graphics]::FromImage($bmp); $g.CopyFromScreen($win.L, $win.T, 0, 0, $bmp.Size); $g.Dispose()
+            $rect = New-Object System.Drawing.Rectangle 0, 0, $win.W, $win.H
+            $data = $bmp.LockBits($rect, [System.Drawing.Imaging.ImageLockMode]::ReadOnly, [System.Drawing.Imaging.PixelFormat]::Format32bppArgb)
+            $bytes = New-Object byte[] ($data.Stride * $win.H)
+            [System.Runtime.InteropServices.Marshal]::Copy($data.Scan0, $bytes, 0, $bytes.Length)
+            $stride = $data.Stride
+            $bmp.UnlockBits($data); $bmp.Dispose()
+            $r = [Ljpc]::FindBar($bytes, $stride, $win.W, $win.H, $mode)
+            if ($r) { return @([int]($win.L + $r[0]), [int]($win.T + $r[1])) }
+            return $null
+          }
+          function ClickButton([string]$name, $win, [int]$mode) {
+            # click a button like the customer: find it by its text through UI Automation, otherwise by its colour
+            try {
+              Add-Type -AssemblyName UIAutomationClient, UIAutomationTypes
+              $ae = [System.Windows.Automation.AutomationElement]
+              $cond = New-Object System.Windows.Automation.PropertyCondition($ae::ProcessIdProperty, [int]$win.Pid)
+              for ($try = 0; $try -lt 4; $try++) {
+                $names = @()
+                foreach ($top in $ae::RootElement.FindAll([System.Windows.Automation.TreeScope]::Children, $cond)) {
+                  foreach ($e in $top.FindAll([System.Windows.Automation.TreeScope]::Descendants, [System.Windows.Automation.Condition]::TrueCondition)) {
+                    $n = $e.Current.Name
+                    if ($n) { $names += $n }
+                    if ($n -and $n.Trim() -eq $name) {
+                      $r = $e.Current.BoundingRectangle
+                      if ($r.Width -gt 0) {
+                        $x = [int]($r.X + $r.Width / 2); $y = [int]($r.Y + $r.Height / 2)
+                        "clicking '$name' at $x,$y (found by its text)"
+                        [Ljpc]::Click($x, $y)
+                        return $true
+                      }
+                    }
+                  }
+                }
+                "UI Automation names (try $try): " + (($names | Select-Object -First 25) -join ' | ')
+                Start-Sleep -Seconds 2
+              }
+            } catch { "UI Automation: $_" }
+            $xy = FindBarCenter $win $mode
+            if ($xy) {
+              "clicking '$name' at $($xy[0]),$($xy[1]) (found by its colour)"
+              [Ljpc]::Click($xy[0], $xy[1])
+              return $true
+            }
+            "button '$name' not found"
+            return $false
           }
           '@ | Set-Content C:\t\helpers.ps1
 
@@ -223,7 +334,7 @@ jobs:
         run: |
           try { Set-Culture nl-NL } catch { "Set-Culture: $_" }
           try { Set-WinUILanguageOverride -Language nl-NL } catch { "Set-WinUILanguageOverride: $_" }
-          foreach ($n in $env:APP_NAME, 'LJPchulpopafstand') {
+          foreach ($n in $env:APP_NAME, 'LJPchulpopafstand', 'LJPc_hulp_op_afstand') {
             $d = Join-Path $env:APPDATA "$n\config"
             New-Item -ItemType Directory -Force $d | Out-Null
             Set-Content -Path (Join-Path $d "${n}_local.toml") -Value "[options]`nlang = 'nl'" -Encoding ascii
@@ -254,7 +365,7 @@ jobs:
           Set-ItemProperty 'HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\Policies\System' -Name PromptOnSecureDesktop -Value 0
           $cred = NewKlant
           StartAsKlant $cred
-          Get-ChildItem 'C:\Users\klant\AppData\Local\ljpchulpopafstand' -ErrorAction SilentlyContinue | Select-Object -First 12 -ExpandProperty Name
+          Get-ChildItem 'C:\Users\klant\AppData\Local\ljpc-hulp-op-afstand' -ErrorAction SilentlyContinue | Select-Object -First 12 -ExpandProperty Name
           Procs
           "consent.exe running: $([bool](Get-Process consent -ErrorAction SilentlyContinue))"
           Shot "windows-standaardgebruiker-uac"
@@ -270,26 +381,31 @@ jobs:
         if: matrix.mode == 'msi'
         run: |
           . C:\t\helpers.ps1
-          $p = Start-Process msiexec.exe -ArgumentList '/i', 'C:\t\ljpc-hulp-op-afstand-windows.msi', '/qn', '/l*v', 'C:\t\msi.log' -PassThru
-          if (-not $p.WaitForExit(600000)) { "msiexec still running after 10 minutes" }
-          "msiexec exit code: $($p.ExitCode)"
-          Get-Content C:\t\msi.log | Select-String -Pattern 'Return value 3|error 1|Product:|Installation success|installed successfully|completed successfully' | Select-Object -First 40
-          Get-Service | Where-Object { $_.Name -match 'ljpc|hulp|rustdesk' -or $_.DisplayName -match 'ljpc|hulp|rustdesk' } | Format-Table Name, DisplayName, Status, StartType -AutoSize
-          Get-CimInstance Win32_Service | Where-Object { $_.Name -match 'ljpc|hulp|rustdesk' -or $_.DisplayName -match 'ljpc|hulp|rustdesk' } | Select-Object Name, StartName, PathName | Format-List
-          Get-ChildItem 'C:\Program Files' | Where-Object { $_.Name -match 'ljpc|hulp|rustdesk' } | ForEach-Object { $_.FullName; Get-ChildItem $_.FullName -Filter *.exe | Select-Object -ExpandProperty Name }
-          Get-ChildItem 'HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall' | Where-Object { $_.PSChildName -match 'ljpc|hulp|rustdesk' -or (Get-ItemProperty $_.PSPath).DisplayName -match 'ljpc|hulp|rustdesk' } | ForEach-Object { $_.PSChildName; Get-ItemProperty $_.PSPath | Select-Object DisplayName, DisplayVersion, InstallLocation | Format-List }
+          MsiInstall C:\t\ljpc-hulp-op-afstand-windows.msi C:\t\msi.log
+          InstallState
           Start-Sleep -Seconds 20
           Procs
           Shot "windows-msi-na-installatie"
-          $exe = Get-ChildItem 'C:\Program Files' -Recurse -Filter *.exe -ErrorAction SilentlyContinue | Where-Object { $_.DirectoryName -match 'ljpc|hulp' -and $_.Name -notmatch 'broker|uninst|printer' } | Select-Object -First 1
-          if ($exe) {
-            "starting $($exe.FullName)"
-            Start-Process explorer.exe -ArgumentList "`"$($exe.FullName)`""
-            Start-Sleep -Seconds 30
-            Procs
-            Shot "windows-msi-scherm"
-            ShotWindows "windows-msi"
-          }
+          $exe = "C:\Program Files\$env:APP_NAME\$env:APP_NAME.exe"
+          "installed exe present: $(Test-Path $exe)"
+          # the administrator opens the installed app
+          Start-Process explorer.exe -ArgumentList "`"$exe`""
+          Start-Sleep -Seconds 30
+          Procs
+          "consent.exe running: $([bool](Get-Process consent -ErrorAction SilentlyContinue))"
+          Shot "windows-msi-scherm"
+          ShotWindows "windows-msi"
+          # then a customer without administrator rights opens it; an installed app must not ask for UAC
+          Get-CimInstance Win32_Process | Where-Object { $_.ExecutablePath -eq $exe -and $_.CommandLine -notmatch '\s--' -and (Invoke-CimMethod -InputObject $_ -MethodName GetOwner).User -eq $env:USERNAME } | ForEach-Object { Stop-Process -Id $_.ProcessId -Force }
+          Set-ItemProperty 'HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\Policies\System' -Name ConsentPromptBehaviorUser -Value 3
+          Set-ItemProperty 'HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\Policies\System' -Name PromptOnSecureDesktop -Value 0
+          $cred = NewKlant
+          StartAsKlant $cred $exe
+          Start-Sleep -Seconds 10
+          Procs
+          "consent.exe running: $([bool](Get-Process consent -ErrorAction SilentlyContinue))"
+          Shot "windows-msi-klant-scherm"
+          ShotWindows "windows-msi-klant"
           Logs
 
       - name: Install from the exe
@@ -305,9 +421,92 @@ jobs:
           "silent install finished after about $($i * 5) s"
           Get-Content C:\t\out.txt, C:\t\err.txt -ErrorAction SilentlyContinue | Where-Object { $_ -notmatch 'password' }
           Shot "windows-exe-installeren-scherm"
-          Get-Service | Where-Object { $_.Name -match 'ljpc|hulp|rustdesk' -or $_.DisplayName -match 'ljpc|hulp|rustdesk' } | Format-Table Name, DisplayName, Status -AutoSize
-          Get-ChildItem 'C:\Program Files' | Where-Object { $_.Name -match 'ljpc|hulp|rustdesk' } | Select-Object -ExpandProperty FullName
+          InstallState
+          Start-Sleep -Seconds 15
           Procs
+          $exe = "C:\Program Files\$env:APP_NAME\$env:APP_NAME.exe"
+          Start-Process explorer.exe -ArgumentList "`"$exe`""
+          Start-Sleep -Seconds 30
+          Procs
+          "consent.exe running: $([bool](Get-Process consent -ErrorAction SilentlyContinue))"
+          Shot "windows-exe-installeren-gestart-scherm"
+          ShotWindows "windows-exe-installeren-gestart"
+          Logs
+
+      - name: Install with the button in the app
+        if: matrix.mode == 'install-button'
+        run: |
+          . C:\t\helpers.ps1
+          Start-Process explorer.exe -ArgumentList 'C:\t\ljpc-hulp-op-afstand-windows.exe'
+          Start-Sleep -Seconds 40
+          Procs
+          $w = AppWindows | Where-Object { -not $_.Cm } | Sort-Object { $_.W * $_.H } -Descending | Select-Object -First 1
+          $w | Format-Table -AutoSize
+          Shot "windows-knop-hoofdvenster-scherm"
+          ShotWindows "windows-knop-hoofdvenster"
+          if ($w) { ClickButton 'Installeren' $w 0 }
+          Start-Sleep -Seconds 15
+          Procs
+          $iw = AppWindows | Where-Object { $_.W -ge 600 } | Select-Object -First 1
+          $iw | Format-Table -AutoSize
+          Shot "windows-knop-installatiepagina-scherm"
+          ShotWindows "windows-knop-installatiepagina"
+          if ($iw) { ClickButton 'Accepteren en installeren' $iw 1 } else { "install page not found" }
+          Start-Sleep -Seconds 5
+          Shot "windows-knop-bezig-scherm"
+          for ($i = 0; $i -lt 36; $i++) {
+            $busy = Get-CimInstance Win32_Process | Where-Object { $_.CommandLine -match '\s--install(\s|$)' }
+            if (-not $busy -and (Get-CimInstance Win32_Service | Where-Object { $_.Name -match 'hulp' })) { break }
+            Start-Sleep -Seconds 5
+          }
+          "install window closed and service present after about $($i * 5) s"
+          Shot "windows-knop-na-installeren-scherm"
+          InstallState
+          Start-Sleep -Seconds 20
+          Procs
+          "consent.exe running: $([bool](Get-Process consent -ErrorAction SilentlyContinue))"
+          ShotWindows "windows-knop-na-installeren"
+          # open it again later, like the customer does from the start menu
+          $exe = "C:\Program Files\$env:APP_NAME\$env:APP_NAME.exe"
+          Start-Process explorer.exe -ArgumentList "`"$exe`""
+          Start-Sleep -Seconds 25
+          Procs
+          Shot "windows-knop-opnieuw-scherm"
+          ShotWindows "windows-knop-opnieuw"
+          Logs
+
+      - name: Install over an older version
+        if: startsWith(matrix.mode, 'msi-over-')
+        run: |
+          . C:\t\helpers.ps1
+          $old = "C:\t\ljpc-hulp-op-afstand-windows-oud-$($env:MODE -replace 'msi-over-', '').msi"
+          Invoke-WebRequest -Uri "$env:BASE_URL/$(Split-Path $old -Leaf)" -OutFile $old
+          "{0} sha256 {1}" -f (Split-Path $old -Leaf), (Get-FileHash $old -Algorithm SHA256).Hash.ToLower()
+          MsiInstall $old C:\t\msi-oud.log
+          Start-Sleep -Seconds 20
+          "== after the old msi"
+          InstallState
+          Procs
+          MsiInstall C:\t\ljpc-hulp-op-afstand-windows.msi C:\t\msi.log
+          Start-Sleep -Seconds 30
+          "== after the new msi"
+          InstallState
+          Procs
+          # does each installed app have its own ID
+          $ids = foreach ($e in Get-ChildItem 'C:\Program Files' -Recurse -Filter *.exe -ErrorAction SilentlyContinue | Where-Object { $_.DirectoryName -match 'hulp' -and $_.Name -match 'hulp' }) {
+            $id = (& $e.FullName --get-id 2>$null | Out-String).Trim()
+            "{0}: id found {1}" -f $e.FullName, ($id -match '^[0-9]{6,}$')
+            $id
+          }
+          $ids | Where-Object { $_ -notmatch '^[0-9]{6,}$' }
+          $found = @($ids | Where-Object { $_ -match '^[0-9]{6,}$' })
+          "IDs found: $($found.Count), different: $(@($found | Select-Object -Unique).Count -eq $found.Count)"
+          Shot "windows-$env:MODE-scherm"
+          Start-Process explorer.exe -ArgumentList "`"C:\Program Files\$env:APP_NAME\$env:APP_NAME.exe`""
+          Start-Sleep -Seconds 25
+          Procs
+          Shot "windows-$env:MODE-gestart-scherm"
+          ShotWindows "windows-$env:MODE-gestart"
           Logs
 
       - name: Start like a downloaded file
@@ -339,7 +538,7 @@ jobs:
           Start-Sleep -Seconds 15
           Procs
           # ask the running app for its ID, the number the customer reads out to Lars
-          $gui = Get-CimInstance Win32_Process | Where-Object { $_.CommandLine -match 'hulpopafstand' -and $_.CommandLine -notmatch '--' } | Select-Object -First 1
+          $gui = Get-CimInstance Win32_Process | Where-Object { $_.ExecutablePath -match "\\$($env:APP_NAME)\.exe$" -and $_.CommandLine -notmatch '\s--' } | Select-Object -First 1
           $id = if ($gui) { (& $gui.ExecutablePath --get-id 2>$null | Out-String).Trim() } else { '' }
           "id found: $($id -match '^[0-9]{6,}$')"
           # the other side: a standard RustDesk 1.5.4 on our server, like the one Lars uses
@@ -366,6 +565,13 @@ jobs:
             Shot "windows-$tag-verbonden-scherm"
             ShotWindows "windows-$tag-verbonden"
             ShotWindows "windows-$tag-verbonden-lars" '\\Local\\rustdesk\\|C:\\t\\rustdesk\.exe'
+            # the connection window minimises itself after Accept; open it again like the customer from the taskbar
+            $cmPids = @(Get-CimInstance Win32_Process | Where-Object { $_.CommandLine -match "$($env:APP_NAME).*--cm" } | ForEach-Object { [int]$_.ProcessId })
+            "restored windows: $([Ljpc]::Restore($cmPids))"
+            Start-Sleep -Seconds 4
+            AppWindows | Format-Table -AutoSize
+            Shot "windows-$tag-klant-verbonden-scherm"
+            ShotWindows "windows-$tag-klant-verbonden" "$($env:APP_NAME).*--cm"
           } else { "no connection window found" }
           Logs
 
@@ -454,7 +660,7 @@ jobs:
           open "$APPI" >/dev/null 2>&1 &
           sleep 12
           shot "mac-${{ matrix.arch }}-eerste-keer-openen"
-          pgrep -fl "hulp op afstand" || echo "app not running yet"
+          pgrep -fl "hulp-op-afstand" || echo "app not running yet"
           # the dialog asks to confirm opening a downloaded app; accept it like the customer would
           limit 30 osascript -e 'tell application "System Events" to tell process "CoreServicesUIAgent" to get name of every button of window 1' 2>&1 || echo "could not read the dialog"
           if ! limit 30 osascript -e 'tell application "System Events" to tell process "CoreServicesUIAgent" to click button "Open" of window 1' 2>&1 \
@@ -465,7 +671,7 @@ jobs:
             open "$APPI" >/dev/null 2>&1 &
           fi
           sleep 20
-          pgrep -fl "hulp op afstand" || echo "app not running"
+          pgrep -fl "hulp-op-afstand" || echo "app not running"
           shot "mac-${{ matrix.arch }}-hoofdvenster"
           sleep 15
           shot "mac-${{ matrix.arch }}-hoofdvenster-later"
@@ -483,7 +689,7 @@ jobs:
             '  usleep(200000)' '}' > "$RUNNER_TEMP/click.swift"
           limit 120 swiftc -O "$RUNNER_TEMP/click.swift" -o "$RUNNER_TEMP/click"
           # where the app window is, then the Configure button in the pink card, like the customer clicks it
-          GEOM=$(limit 30 osascript -e 'tell application "System Events" to tell (first process whose name contains "hulp op afstand") to get {position, size} of window 1' 2>&1) || true
+          GEOM=$(limit 30 osascript -e 'tell application "System Events" to tell (first process whose name contains "hulp-op-afstand") to get {position, size} of window 1' 2>&1) || true
           echo "window: $GEOM"
           IFS=', ' read -r WX WY WW WH <<<"$GEOM"
           if [[ "$WX" =~ ^[0-9]+$ ]]; then
@@ -513,7 +719,7 @@ jobs:
       - name: Logs
         if: always()
         run: |
-          pgrep -fl "hulp op afstand" || true
+          pgrep -fl "hulp-op-afstand" || true
           find "$HOME/Library/Logs" -path '*hulp*' -name '*.log' 2>/dev/null | while read -r f; do
             echo "== $f"; grep -Ei 'permission|screen|accessib|Failed|error|register|rendezvous' "$f" | grep -viE 'password|key=' | head -40
           done
