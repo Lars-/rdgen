@@ -75,6 +75,16 @@ jobs:
     name: Build Windows
     needs: [build-RustDeskTempTopMostWindow, generate-bridge, setup]
     runs-on: ${{ matrix.job.os }}
+    permissions:
+      contents: read
+      actions: read
+      # lets azure/login exchange a GitHub OIDC token for Azure access; no client secret on GitHub
+      id-token: write
+    env:
+      # Azure Artifact Signing runs only when all five values exist; otherwise the steps below
+      # that check AZ_SIGN are skipped and the build is the same as without signing
+      AZ_SIGN: ${{ secrets.AZURE_CLIENT_ID != '' && secrets.AZURE_TENANT_ID != '' && vars.AZURE_SIGNING_ENDPOINT != '' && vars.AZURE_SIGNING_ACCOUNT != '' && vars.AZURE_SIGNING_PROFILE != '' }}
+      AZ_SIGN_TIMESTAMP: http://timestamp.acs.microsoft.com
     strategy:
       fail-fast: false
       matrix:
@@ -705,6 +715,84 @@ jobs:
           Remove-Item ./rustdesk/unsigned_files.zip
           Remove-Item ./rustdesk/signed_files.zip
 
+      # Azure Artifact Signing, part 1: the files that go into the self-extracting exe and the msi
+      # are signed here, before they are packed. The msi custom action dll is built early for the
+      # same reason; "Build msi" later finds it up to date and embeds the signed copy.
+      - name: Add MSBuild to PATH for signing
+        if: env.AZ_SIGN == 'true'
+        uses: microsoft/setup-msbuild@v3
+
+      - name: Build msi custom actions for signing
+        if: env.AZ_SIGN == 'true'
+        run: |
+          pushd ./res/msi
+          nuget restore msi.sln
+          msbuild msi.sln -t:CustomActions -p:Configuration=Release -p:Platform=x64 /p:TargetVersion=Windows10
+          popd
+
+      - name: List files to sign before packing
+        id: sign-inner-list
+        if: env.AZ_SIGN == 'true'
+        shell: pwsh
+        run: |
+          # every exe and dll next to the app; the subfolders hold driver packages whose catalog
+          # files cover the binaries as they are, so those stay untouched. Files that already carry
+          # a valid signature (third-party redistributables) keep it.
+          $files = @(Get-ChildItem ./rustdesk -File | Where-Object { $_.Extension -in '.exe', '.dll' })
+          $files += @(Get-ChildItem ./res/msi -Recurse -File -Filter CustomActions.dll | Where-Object { $_.FullName -notmatch '\\obj\\' })
+          $todo = @()
+          foreach ($f in $files) {
+            $s = Get-AuthenticodeSignature -LiteralPath $f.FullName
+            if ($s.Status -eq 'Valid') { "keep  $($f.Name): $($s.SignerCertificate.Subject)" } else { "sign  $($f.Name) ($($s.Status))"; $todo += $f.FullName }
+          }
+          if (-not ($todo | Where-Object { $_ -match '\\CustomActions\.dll$' })) { "::warning::CustomActions.dll not found, the msi custom actions stay unsigned" }
+          "files=$($todo -join ',')" >> $env:GITHUB_OUTPUT
+
+      - name: Azure login for signing before packing
+        if: env.AZ_SIGN == 'true' && steps.sign-inner-list.outputs.files != ''
+        uses: azure/login@a641126d1b8aa4d1fa005f4f92df94a3a4c4c906 # v3.1.0
+        with:
+          client-id: ${{ secrets.AZURE_CLIENT_ID }}
+          tenant-id: ${{ secrets.AZURE_TENANT_ID }}
+          allow-no-subscriptions: true
+
+      - name: Sign files before packing with Artifact Signing
+        if: env.AZ_SIGN == 'true' && steps.sign-inner-list.outputs.files != ''
+        uses: azure/artifact-signing-action@c7ab2a863ab5f9a846ddb8265964877ef296ee82 # v2.0.0
+        with:
+          endpoint: ${{ vars.AZURE_SIGNING_ENDPOINT }}
+          signing-account-name: ${{ vars.AZURE_SIGNING_ACCOUNT }}
+          certificate-profile-name: ${{ vars.AZURE_SIGNING_PROFILE }}
+          files: ${{ steps.sign-inner-list.outputs.files }}
+          file-digest: SHA256
+          timestamp-rfc3161: ${{ env.AZ_SIGN_TIMESTAMP }}
+          timestamp-digest: SHA256
+          exclude-environment-credential: true
+          exclude-workload-identity-credential: true
+          exclude-managed-identity-credential: true
+          exclude-shared-token-cache-credential: true
+          exclude-visual-studio-credential: true
+          exclude-visual-studio-code-credential: true
+          exclude-azure-cli-credential: false
+          exclude-azure-powershell-credential: true
+          exclude-azure-developer-cli-credential: true
+          exclude-interactive-browser-credential: true
+
+      - name: Check signatures before packing
+        if: env.AZ_SIGN == 'true' && steps.sign-inner-list.outputs.files != ''
+        shell: pwsh
+        env:
+          FILES: ${{ steps.sign-inner-list.outputs.files }}
+        run: |
+          # signing must not fail silently: a missing signature or time stamp stops the build
+          $bad = 0
+          foreach ($f in $env:FILES -split ',') {
+            $s = Get-AuthenticodeSignature -LiteralPath $f
+            "{0}: {1}, signer {2}, time stamp by {3}" -f (Split-Path $f -Leaf), $s.Status, $s.SignerCertificate.Subject, $s.TimeStamperCertificate.Subject
+            if ($s.Status -ne 'Valid' -or -not $s.TimeStamperCertificate) { $bad++ }
+          }
+          if ($bad) { "::error::$bad file(s) without a valid, time-stamped signature"; exit 1 }
+
       - name: Create custom.txt file
         shell: bash
         run: |
@@ -778,6 +866,68 @@ jobs:
           Expand-Archive -Path ./SignOutput/signed_files.zip -DestinationPath ./SignOutput/ -Force
           Remove-Item ./SignOutput/unsigned_files.zip
           Remove-Item ./SignOutput/signed_files.zip
+
+      # Azure Artifact Signing, part 2: the self-extracting exe and the msi themselves. A new login,
+      # because the GitHub token from the first login is only valid for a few minutes.
+      - name: List exe and msi to sign
+        id: sign-outer-list
+        if: env.AZ_SIGN == 'true'
+        shell: pwsh
+        run: |
+          $todo = @(Get-ChildItem ./SignOutput -File | Where-Object { $_.Extension -in '.exe', '.msi' } | ForEach-Object { $_.FullName })
+          $todo | ForEach-Object { "sign  $(Split-Path $_ -Leaf)" }
+          "files=$($todo -join ',')" >> $env:GITHUB_OUTPUT
+
+      - name: Azure login for signing exe and msi
+        if: env.AZ_SIGN == 'true' && steps.sign-outer-list.outputs.files != ''
+        uses: azure/login@a641126d1b8aa4d1fa005f4f92df94a3a4c4c906 # v3.1.0
+        with:
+          client-id: ${{ secrets.AZURE_CLIENT_ID }}
+          tenant-id: ${{ secrets.AZURE_TENANT_ID }}
+          allow-no-subscriptions: true
+
+      - name: Sign exe and msi with Artifact Signing
+        if: env.AZ_SIGN == 'true' && steps.sign-outer-list.outputs.files != ''
+        uses: azure/artifact-signing-action@c7ab2a863ab5f9a846ddb8265964877ef296ee82 # v2.0.0
+        with:
+          endpoint: ${{ vars.AZURE_SIGNING_ENDPOINT }}
+          signing-account-name: ${{ vars.AZURE_SIGNING_ACCOUNT }}
+          certificate-profile-name: ${{ vars.AZURE_SIGNING_PROFILE }}
+          files: ${{ steps.sign-outer-list.outputs.files }}
+          # shown as the program name in the UAC prompt of the msi
+          description: ${{ env.appname }}
+          file-digest: SHA256
+          timestamp-rfc3161: ${{ env.AZ_SIGN_TIMESTAMP }}
+          timestamp-digest: SHA256
+          exclude-environment-credential: true
+          exclude-workload-identity-credential: true
+          exclude-managed-identity-credential: true
+          exclude-shared-token-cache-credential: true
+          exclude-visual-studio-credential: true
+          exclude-visual-studio-code-credential: true
+          exclude-azure-cli-credential: false
+          exclude-azure-powershell-credential: true
+          exclude-azure-developer-cli-credential: true
+          exclude-interactive-browser-credential: true
+
+      - name: Check signatures of exe and msi
+        if: env.AZ_SIGN == 'true' && steps.sign-outer-list.outputs.files != ''
+        shell: pwsh
+        env:
+          FILES: ${{ steps.sign-outer-list.outputs.files }}
+        run: |
+          $bad = 0
+          foreach ($f in $env:FILES -split ',') {
+            $s = Get-AuthenticodeSignature -LiteralPath $f
+            "{0}: {1}, signer {2}, time stamp by {3}" -f (Split-Path $f -Leaf), $s.Status, $s.SignerCertificate.Subject, $s.TimeStamperCertificate.Subject
+            if ($s.Status -ne 'Valid' -or -not $s.TimeStamperCertificate) { $bad++ }
+          }
+          # the custom action dll inside the msi is the copy signed before packing, unless "Build msi" rebuilt it
+          Get-ChildItem ./res/msi -Recurse -File -Filter CustomActions.dll | Where-Object { $_.FullName -notmatch '\\obj\\' } | ForEach-Object {
+            $s = Get-AuthenticodeSignature -LiteralPath $_.FullName
+            if ($s.Status -eq 'Valid') { "CustomActions.dll in the msi: signed" } else { "::warning::CustomActions.dll was rebuilt after signing ($($s.Status)), the msi carries an unsigned custom action dll" }
+          }
+          if ($bad) { "::error::$bad file(s) without a valid, time-stamped signature"; exit 1 }
 
       - name: rename rustdesk.exe to filename.exe
         run: |
