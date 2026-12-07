@@ -596,16 +596,6 @@ jobs:
           echo -n '${{ env.custom }}' > "$APP/Contents/Resources/custom_.txt"
           ls -l "$APP/Contents/Resources/custom_.txt"
       
-      - name: Install rcodesign tool
-        if: env.MACOS_P12_BASE64 != null
-        shell: bash
-        run: |
-          pushd /tmp
-          wget https://github.com/indygreg/apple-platform-rs/releases/download/apple-codesign%2F0.22.0/apple-codesign-0.22.0-macos-universal.tar.gz
-          tar -zxvf apple-codesign-0.22.0-macos-universal.tar.gz
-          mv apple-codesign-0.22.0-macos-universal/rcodesign /usr/local/bin
-          popd
-
       - name: Install build runtime
         run: |
           brew install llvm create-dmg nasm cmake gcc wget ninja
@@ -647,7 +637,8 @@ jobs:
         continue-on-error: false
         shell: bash
         run: |
-          ASSETS_DIR="build/macos/Build/Products/Release/RustDesk.app/Contents/Frameworks/App.framework/Versions/Current/Resources/flutter_assets/assets"
+          APP=$(find ./flutter/build/macos/Build/Products/Release -maxdepth 1 -name "*.app" | head -n 1)
+          ASSETS_DIR="$APP/Contents/Frameworks/App.framework/Versions/A/Resources/flutter_assets/assets"
           mkdir -p "$ASSETS_DIR"
           curl -k -L --tlsv1.2 --proto =https --ssl-reqd \
             -H "User-Agent: Mozilla/5.0" \
@@ -657,63 +648,92 @@ jobs:
             -O "$ASSETS_DIR/logo.png" \
             "${{ env.logolink_url }}/get_png?filename=${{ env.logolink_file }}&uuid=${{ env.logolink_uuid }}"
 
+      - name: Use the display name for the app bundle
+        shell: bash
+        run: |
+          # RustDesk looks for /Applications/<app-name>.app/Contents/MacOS/<app-name>,
+          # with app-name from custom_.txt, so the bundle and executable carry that name.
+          cd flutter/build/macos/Build/Products/Release
+          APP=$(find . -maxdepth 1 -name "*.app" | head -n 1)
+          APP=${APP#./}
+          DISPLAY_NAME=$(printf '%s' "$custom" | base64 --decode | python3 -c 'import json,sys; print(json.load(sys.stdin).get("app-name", ""))')
+          if [ -z "$DISPLAY_NAME" ] || ! printf '%s' "$DISPLAY_NAME" | grep -Eq '^[A-Za-z0-9][A-Za-z0-9 ._-]*$'; then
+            echo "Keeping bundle name $APP"
+            exit 0
+          fi
+          PLIST="$APP/Contents/Info.plist"
+          OLD_EXE=$(/usr/libexec/PlistBuddy -c 'Print :CFBundleExecutable' "$PLIST")
+          if [ "$OLD_EXE" != "$DISPLAY_NAME" ]; then
+            mv "$APP/Contents/MacOS/$OLD_EXE" "$APP/Contents/MacOS/$DISPLAY_NAME"
+          fi
+          plutil -replace CFBundleExecutable -string "$DISPLAY_NAME" "$PLIST"
+          plutil -replace CFBundleName -string "$DISPLAY_NAME" "$PLIST"
+          plutil -replace CFBundleDisplayName -string "$DISPLAY_NAME" "$PLIST"
+          if [ "$APP" != "$DISPLAY_NAME.app" ]; then
+            mv "$APP" "$DISPLAY_NAME.app"
+          fi
+          echo "appname=$DISPLAY_NAME" >> "$GITHUB_ENV"
+          ls -la "$DISPLAY_NAME.app/Contents/MacOS"
+
       - name: Sign macOS app bundle
         if: env.MACOS_P12_BASE64 != ''
+        shell: bash
+        env:
+          P12_BASE64: ${{ secrets.MACOS_P12_BASE64 }}
+          P12_PASSWORD: ${{ secrets.MACOS_P12_PASSWORD }}
         run: |
-            cd flutter/build/macos/Build/Products/Release
-            # Debug info
-            echo "Current directory contents:"
-            ls -la
-            
-            # Rename RustDesk.app to the custom app name first
-            if [ -d "RustDesk.app" ]; then
-              # First rename the app if it's still called RustDesk.app
-              mv "RustDesk.app" "${{ env.appname }}.app"
-              echo "Renamed RustDesk.app to ${{ env.appname }}.app"
-            fi
-            
-            echo "App bundle contents after rename:"
-            ls -la "${{ env.appname }}.app" || echo "App not found"
-            ls -la "${{ env.appname }}.app/Contents" || echo "Contents not found"
-            
-            # Decode the certificate
-            echo "${{ secrets.MACOS_P12_BASE64 }}" | base64 --decode > certificate.p12
-            
-            # Sign the app bundle and its contents
-            if [ -d "${{ env.appname }}.app/Contents/MacOS" ]; then
-              echo "Signing main executable..."
-              MAIN_EXECUTABLE="${{ env.appname }}.app/Contents/MacOS/${{ env.appname }}"
-              if [ -f "$MAIN_EXECUTABLE" ]; then
-                rcodesign sign --p12-file certificate.p12 --p12-password "${{ secrets.MACOS_P12_PASSWORD }}" \
-                  --code-signature-flags runtime "$MAIN_EXECUTABLE"
-              else
-                echo "Main executable not found at expected path: $MAIN_EXECUTABLE"
-                # Try to find the actual executable
-                echo "Available executables in MacOS directory:"
-                ls -la "${{ env.appname }}.app/Contents/MacOS/"
-                ACTUAL_EXECUTABLE=$(ls "${{ env.appname }}.app/Contents/MacOS/" | head -n 1)
-                if [ -n "$ACTUAL_EXECUTABLE" ]; then
-                  echo "Found executable: $ACTUAL_EXECUTABLE"
-                  rcodesign sign --p12-file certificate.p12 --p12-password "${{ secrets.MACOS_P12_PASSWORD }}" \
-                    --code-signature-flags runtime "${{ env.appname }}.app/Contents/MacOS/$ACTUAL_EXECUTABLE"
-                fi
+          set -euo pipefail
+          cd flutter/build/macos/Build/Products/Release
+          if [ -d "RustDesk.app" ] && [ ! -d "${{ env.appname }}.app" ]; then
+            mv "RustDesk.app" "${{ env.appname }}.app"
+          fi
+          APP="${{ env.appname }}.app"
+          ENTITLEMENTS="$GITHUB_WORKSPACE/flutter/macos/Runner/Release.entitlements"
+          test -f "$ENTITLEMENTS"
+
+          # Temporary keychain with the Developer ID certificate
+          KEYCHAIN="$RUNNER_TEMP/signing.keychain-db"
+          KEYCHAIN_PASSWORD=$(openssl rand -hex 24)
+          printf '%s' "$P12_BASE64" | base64 --decode > "$RUNNER_TEMP/signing.p12"
+          security create-keychain -p "$KEYCHAIN_PASSWORD" "$KEYCHAIN"
+          security set-keychain-settings -lut 21600 "$KEYCHAIN"
+          security unlock-keychain -p "$KEYCHAIN_PASSWORD" "$KEYCHAIN"
+          security import "$RUNNER_TEMP/signing.p12" -k "$KEYCHAIN" -P "$P12_PASSWORD" -T /usr/bin/codesign >/dev/null
+          rm -f "$RUNNER_TEMP/signing.p12"
+          security set-key-partition-list -S apple-tool:,apple:,codesign: -s -k "$KEYCHAIN_PASSWORD" "$KEYCHAIN" >/dev/null
+          security list-keychains -d user -s "$KEYCHAIN" $(security list-keychains -d user | tr -d '"')
+          IDENTITY=$(security find-identity -v -p codesigning "$KEYCHAIN" | awk '/Developer ID Application/ {print $2; exit}')
+          if [ -z "$IDENTITY" ]; then
+            echo "No Developer ID Application identity in the certificate"
+            exit 1
+          fi
+          echo "MACOS_SIGN_IDENTITY=$IDENTITY" >> "$GITHUB_ENV"
+          echo "MACOS_SIGN_KEYCHAIN=$KEYCHAIN" >> "$GITHUB_ENV"
+
+          # Inside out: every Mach-O in Frameworks, the frameworks, the service binary,
+          # then the app with hardened runtime, a secure timestamp and the entitlements.
+          xattr -cr "$APP"
+          SIGN=(codesign --force --options runtime --timestamp --keychain "$KEYCHAIN" --sign "$IDENTITY")
+          if [ -d "$APP/Contents/Frameworks" ]; then
+            while IFS= read -r -d '' code; do
+              if file -b "$code" | grep -q 'Mach-O'; then
+                "${SIGN[@]}" "$code"
               fi
-              
-              echo "Signing frameworks..."
-              find "${{ env.appname }}.app/Contents/Frameworks" -type f -not -name ".*" -exec \
-                rcodesign sign --p12-file certificate.p12 --p12-password "${{ secrets.MACOS_P12_PASSWORD }}" \
-                --code-signature-flags runtime {} \;
-              
-              echo "Signing main bundle..."
-              rcodesign sign --p12-file certificate.p12 --p12-password "${{ secrets.MACOS_P12_PASSWORD }}" \
-                --code-signature-flags runtime "${{ env.appname }}.app"
-            else
-              echo "Error: Invalid app bundle structure"
-              exit 1
+            done < <(find "$APP/Contents/Frameworks" -type f -print0)
+            while IFS= read -r -d '' framework; do
+              "${SIGN[@]}" "$framework"
+            done < <(find "$APP/Contents/Frameworks" -depth -type d -name '*.framework' -print0)
+          fi
+          while IFS= read -r -d '' code; do
+            if [ "$(basename "$code")" != "${{ env.appname }}" ] && file -b "$code" | grep -q 'Mach-O'; then
+              "${SIGN[@]}" "$code"
             fi
-            
-            # Clean up
-            rm certificate.p12 
+          done < <(find "$APP/Contents/MacOS" -type f -print0)
+          "${SIGN[@]}" --generate-entitlement-der --entitlements "$ENTITLEMENTS" "$APP"
+
+          codesign --verify --deep --strict --verbose=2 "$APP"
+          codesign -dv --verbose=4 "$APP" 2>&1 | grep -E '^(Executable|Identifier|Format|CodeDirectory|Authority|Timestamp|TeamIdentifier|Runtime Version)'
+          codesign -d --entitlements - --xml "$APP" | plutil -p -
 
       - name: Ad-hoc Sign macOS app bundle (Fallback)
         if: env.MACOS_P12_BASE64 == '' || env.MACOS_P12_BASE64 == null
@@ -769,6 +789,16 @@ jobs:
             "${{ env.appname }}.app"
           mv "${{ env.appname }}-${{ matrix.job.arch }}.dmg" $GITHUB_WORKSPACE/
   
+      - name: Sign DMG
+        if: env.MACOS_P12_BASE64 != ''
+        shell: bash
+        run: |
+          set -euo pipefail
+          DMG="$GITHUB_WORKSPACE/${{ env.appname }}-${{ matrix.job.arch }}.dmg"
+          codesign --force --timestamp --keychain "$MACOS_SIGN_KEYCHAIN" --sign "$MACOS_SIGN_IDENTITY" "$DMG"
+          codesign --verify --strict --verbose=2 "$DMG"
+          codesign -dv --verbose=2 "$DMG" 2>&1 | grep -E '^(Authority|Timestamp|TeamIdentifier)'
+
       - name: Rename rustdesk
         if: env.UPLOAD_ARTIFACT == 'true'
         run: |
@@ -809,6 +839,11 @@ jobs:
             -H "Authorization: Bearer ${{ env.token }}" \
             -F "file=@$GITHUB_WORKSPACE/${{ env.filename }}-${{ matrix.job.arch }}.dmg" \
             "${{ env.apiServer }}/api/save_custom_client"
+
+      - name: Remove signing keychain
+        if: always() && env.MACOS_SIGN_KEYCHAIN != ''
+        shell: bash
+        run: security delete-keychain "$MACOS_SIGN_KEYCHAIN" || true
 
   cleanup:
     needs: [build-for-macos]
