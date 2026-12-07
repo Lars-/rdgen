@@ -159,6 +159,15 @@ jobs:
             Write-Host "desktop access for klant: $([Ljpc]::OpenDesktopToAll())"
             New-Object System.Management.Automation.PSCredential('klant', $sec)
           }
+          function Watch([int]$seconds) {
+            # which app processes run in the first seconds after a start, and what crashed
+            for ($i = 2; $i -le $seconds; $i += 2) {
+              Start-Sleep -Seconds 2
+              $ps = Get-CimInstance Win32_Process | Where-Object { $_.Name -match 'hulp|ljpc|consent' -or $_.CommandLine -match 'hulpopafstand|hulp-op-afstand' }
+              "t+${i}s: " + (($ps | ForEach-Object { "$($_.ProcessId) $($_.Name)" }) -join ', ')
+            }
+            Get-WinEvent -LogName Application -MaxEvents 40 -ErrorAction SilentlyContinue | Where-Object { $_.ProviderName -match 'Application Error|Windows Error Reporting|Application Hang|SideBySide' } | Select-Object -First 4 | ForEach-Object { "event $($_.TimeCreated) $($_.ProviderName): $(($_.Message -split "`n" | Select-Object -First 6) -join ' | ')" }
+          }
           function Logs {
             $dirs = @("C:\Users", "C:\Windows\System32\config\systemprofile\AppData\Roaming", "C:\Windows\ServiceProfiles\LocalService\AppData\Roaming")
             foreach ($d in $dirs) {
@@ -229,7 +238,9 @@ jobs:
           Set-ItemProperty 'HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\Policies\System' -Name PromptOnSecureDesktop -Value 0
           $cred = NewKlant
           $p = Start-Process -FilePath C:\t\ljpc-hulp-op-afstand-windows.exe -Credential $cred -LoadUserProfile -WorkingDirectory C:\t -PassThru
-          Start-Sleep -Seconds 25
+          Watch 24
+          Get-ChildItem 'C:\Users\klant\AppData\Local' -Force -ErrorAction SilentlyContinue | Select-Object -ExpandProperty Name
+          Get-ChildItem 'C:\Users\klant\AppData\Local\ljpchulpopafstand' -ErrorAction SilentlyContinue | Select-Object -First 12 -ExpandProperty Name
           Procs
           "consent.exe running: $([bool](Get-Process consent -ErrorAction SilentlyContinue))"
           Shot "windows-standaardgebruiker-uac"
@@ -311,11 +322,13 @@ jobs:
           } else {
             Start-Process explorer.exe -ArgumentList 'C:\t\ljpc-hulp-op-afstand-windows.exe'
           }
-          Start-Sleep -Seconds 45
+          Watch 30
+          Start-Sleep -Seconds 15
           Procs
-          $cfg = Get-ChildItem C:\Users -Recurse -Force -Filter "$env:APP_NAME.toml" -ErrorAction SilentlyContinue | Where-Object { $_.DirectoryName -match '\\config$' } | Select-Object -First 1
-          $id = if ($cfg) { (Select-String -Path $cfg.FullName -Pattern "^id\s*=\s*'([0-9]+)'").Matches | ForEach-Object { $_.Groups[1].Value } | Select-Object -First 1 }
-          "customer config: $($cfg.FullName), id found: $([bool]$id)"
+          # ask the running app for its ID, the number the customer reads out to Lars
+          $gui = Get-CimInstance Win32_Process | Where-Object { $_.CommandLine -match 'hulpopafstand' -and $_.CommandLine -notmatch '--' } | Select-Object -First 1
+          $id = if ($gui) { (& $gui.ExecutablePath --get-id 2>$null | Out-String).Trim() } else { '' }
+          "id found: $($id -match '^[0-9]{6,}$')"
           # the other side: a standard RustDesk 1.5.4 on our server, like the one Lars uses
           Invoke-WebRequest -Uri https://github.com/rustdesk/rustdesk/releases/download/1.5.4/rustdesk-1.5.4-x86_64.exe -OutFile C:\t\rustdesk.exe
           $d = Join-Path $env:APPDATA 'RustDesk\config'
