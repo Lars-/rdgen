@@ -1,7 +1,8 @@
 name: LJPc verify client
 run-name: LJPc verify client
 # Starts a built client on GitHub-hosted Windows and macOS machines, reports how it runs
-# and takes screenshots. Uses no secrets; everything it downloads is a public test file.
+# and takes screenshots. The only secret it reads is the public key of the RustDesk server
+# (RUSTDESK_SERVER_KEY), which every client carries anyway; the connection test needs it.
 on:
   workflow_dispatch:
     inputs:
@@ -17,6 +18,10 @@ on:
         description: 'test macOS'
         type: boolean
         default: true
+      windows_modes:
+        description: 'Windows modes as a JSON list'
+        type: string
+        default: '["admin", "standard-user", "msi", "silent-install", "smartscreen", "connect-admin", "connect-standard"]'
 
 permissions:
   contents: read
@@ -24,6 +29,7 @@ permissions:
 env:
   BASE_URL: ${{ inputs.base_url }}
   APP_NAME: "LJPc hulp op afstand"
+  RS_HOST: rustdesk.ljpc.network
 
 jobs:
   windows:
@@ -34,7 +40,9 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        mode: [admin, doubleclick, standard-user, msi, silent-install, smartscreen]
+        mode: ${{ fromJSON(inputs.windows_modes) }}
+    env:
+      MODE: ${{ matrix.mode }}
     defaults:
       run:
         shell: pwsh
@@ -59,6 +67,24 @@ jobs:
             [DllImport("user32.dll")] static extern uint GetWindowThreadProcessId(IntPtr h, out int pid);
             [StructLayout(LayoutKind.Sequential)] public struct RECT { public int L, T, R, B; }
             [DllImport("dwmapi.dll")] static extern int DwmGetWindowAttribute(IntPtr h, int a, out RECT r, int s);
+            [DllImport("user32.dll", SetLastError=true)] static extern IntPtr OpenWindowStation(string n, bool i, uint a);
+            [DllImport("user32.dll", SetLastError=true)] static extern IntPtr OpenDesktop(string n, uint f, bool i, uint a);
+            [DllImport("advapi32.dll")] static extern uint SetSecurityInfo(IntPtr h, int t, uint si, IntPtr o, IntPtr g, IntPtr d, IntPtr s);
+            [DllImport("user32.dll")] static extern bool SetCursorPos(int x, int y);
+            [DllImport("user32.dll")] static extern void mouse_event(uint f, uint dx, uint dy, uint d, IntPtr e);
+            // a process started with other credentials needs access to this desktop to show a window
+            public static string OpenDesktopToAll() {
+              IntPtr ws = OpenWindowStation("winsta0", false, 0x00060000);
+              IntPtr dt = OpenDesktop("default", 0, false, 0x00060000);
+              uint a = ws == IntPtr.Zero ? 9999 : SetSecurityInfo(ws, 7, 4, IntPtr.Zero, IntPtr.Zero, IntPtr.Zero, IntPtr.Zero);
+              uint b = dt == IntPtr.Zero ? 9999 : SetSecurityInfo(dt, 7, 4, IntPtr.Zero, IntPtr.Zero, IntPtr.Zero, IntPtr.Zero);
+              return "winsta0 " + a + ", default desktop " + b;
+            }
+            public static void Click(int x, int y) {
+              SetCursorPos(x, y); System.Threading.Thread.Sleep(300);
+              mouse_event(2, 0, 0, 0, IntPtr.Zero); System.Threading.Thread.Sleep(100);
+              mouse_event(4, 0, 0, 0, IntPtr.Zero);
+            }
             public static string Elevated(int pid) {
               IntPtr p = OpenProcess(0x1000, false, pid); if (p == IntPtr.Zero) return "?";
               IntPtr t; if (!OpenProcessToken(p, 0x0008, out t)) { CloseHandle(p); return "?"; }
@@ -72,7 +98,7 @@ jobs:
                 int pid; GetWindowThreadProcessId(h, out pid);
                 if (set.Contains(pid) && IsWindowVisible(h)) {
                   RECT r; if (DwmGetWindowAttribute(h, 9, out r, Marshal.SizeOf(typeof(RECT))) == 0 && r.R - r.L > 50 && r.B - r.T > 50)
-                    res.Add(new int[] { r.L, r.T, r.R - r.L, r.B - r.T });
+                    res.Add(new int[] { r.L, r.T, r.R - r.L, r.B - r.T, pid });
                 }
                 return true; }, IntPtr.Zero);
               return res;
@@ -90,8 +116,16 @@ jobs:
               Write-Host "screenshot $name ($($b.Width)x$($b.Height))"
             } catch { Write-Host "screenshot $name failed: $_" }
           }
-          function ShotWindows([string]$name) {
-            $pids = @(Get-CimInstance Win32_Process | Where-Object { $_.CommandLine -match 'hulp op afstand|hulpopafstand' } | ForEach-Object { [int]$_.ProcessId })
+          function AppWindows([string]$pattern = 'hulp op afstand|hulpopafstand') {
+            $procs = @(Get-CimInstance Win32_Process | Where-Object { $_.CommandLine -match $pattern })
+            if ($procs.Count -eq 0) { return @() }
+            foreach ($w in [Ljpc]::Windows(@($procs | ForEach-Object { [int]$_.ProcessId }))) {
+              $cmd = ($procs | Where-Object { $_.ProcessId -eq $w[4] }).CommandLine
+              [pscustomobject]@{ L = $w[0]; T = $w[1]; W = $w[2]; H = $w[3]; Pid = $w[4]; Cm = ($cmd -match '--cm') }
+            }
+          }
+          function ShotWindows([string]$name, [string]$pattern = 'hulp op afstand|hulpopafstand') {
+            $pids = @(Get-CimInstance Win32_Process | Where-Object { $_.CommandLine -match $pattern } | ForEach-Object { [int]$_.ProcessId })
             if ($pids.Count -eq 0) { Write-Host "no app process for $name"; return }
             $i = 0
             foreach ($w in [Ljpc]::Windows($pids)) {
@@ -102,7 +136,7 @@ jobs:
                 $suffix = if ($i -eq 0) { '' } else { "-$i" }
                 $bmp.Save("C:\shots\$name-venster$suffix.png", [System.Drawing.Imaging.ImageFormat]::Png)
                 $g.Dispose(); $bmp.Dispose()
-                Write-Host "window screenshot $name-venster$suffix ($($w[0]),$($w[1]) $($w[2])x$($w[3]))"
+                Write-Host "window screenshot $name-venster$suffix ($($w[0]),$($w[1]) $($w[2])x$($w[3]) pid $($w[4]))"
                 $i++
               } catch { Write-Host "window screenshot failed: $_" }
             }
@@ -113,6 +147,17 @@ jobs:
               $cmd = ($_.CommandLine -replace '--portable-service-shmem-name=\S+', '--portable-service-shmem-name=...')
               "{0,6} ppid={1,6} session={2} owner={3}\{4} {5} | {6}" -f $_.ProcessId, $_.ParentProcessId, $_.SessionId, $o.Domain, $o.User, [Ljpc]::Elevated($_.ProcessId), $cmd
             }
+          }
+          function NewKlant {
+            # a customer account without administrator rights
+            $chars = (48..57) + (65..90) + (97..122)
+            $pw = -join ($chars | Get-Random -Count 24 | ForEach-Object { [char]$_ }) + 'a1!'
+            $sec = ConvertTo-SecureString $pw -AsPlainText -Force
+            New-LocalUser -Name klant -Password $sec -PasswordNeverExpires | Out-Null
+            Add-LocalGroupMember -Group Users -Member klant
+            Write-Host "klant is admin: $([bool](Get-LocalGroupMember -Group Administrators | Where-Object { $_.Name -match '\\klant$' }))"
+            Write-Host "desktop access for klant: $([Ljpc]::OpenDesktopToAll())"
+            New-Object System.Management.Automation.PSCredential('klant', $sec)
           }
           function Logs {
             $dirs = @("C:\Users", "C:\Windows\System32\config\systemprofile\AppData\Roaming", "C:\Windows\ServiceProfiles\LocalService\AppData\Roaming")
@@ -175,40 +220,26 @@ jobs:
           Procs
           Logs
 
-      - name: Start by double click
-        if: matrix.mode == 'doubleclick'
-        run: |
-          . C:\t\helpers.ps1
-          # explorer runs without elevation, like a customer who double-clicks the download;
-          # this runner approves UAC for administrators without asking (ConsentPromptBehaviorAdmin=0)
-          Start-Process explorer.exe -ArgumentList 'C:\t\ljpc-hulp-op-afstand-windows.exe'
-          Start-Sleep -Seconds 40
-          Procs
-          Shot "windows-dubbelklik-scherm"
-          ShotWindows "windows-dubbelklik"
-          Start-Sleep -Seconds 20
-          Procs
-          Logs
-
       - name: Start as a standard user
         if: matrix.mode == 'standard-user'
         run: |
           . C:\t\helpers.ps1
-          # a customer without administrator rights: UAC cannot elevate this account
-          $chars = (48..57) + (65..90) + (97..122)
-          $pw = -join ($chars | Get-Random -Count 24 | ForEach-Object { [char]$_ }) + 'a1!'
-          $sec = ConvertTo-SecureString $pw -AsPlainText -Force
-          New-LocalUser -Name klant -Password $sec -PasswordNeverExpires | Out-Null
-          Add-LocalGroupMember -Group Users -Member klant
-          "klant is admin: $([bool](Get-LocalGroupMember -Group Administrators | Where-Object { $_.Name -match '\\klant$' }))"
-          $cred = New-Object System.Management.Automation.PSCredential('klant', $sec)
-          Start-Process -FilePath C:\t\ljpc-hulp-op-afstand-windows.exe -Credential $cred -LoadUserProfile -WorkingDirectory C:\t
-          Start-Sleep -Seconds 45
+          # a customer without administrator rights; show the UAC prompt on the normal desktop so it can be captured
+          Set-ItemProperty 'HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\Policies\System' -Name ConsentPromptBehaviorUser -Value 3
+          Set-ItemProperty 'HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\Policies\System' -Name PromptOnSecureDesktop -Value 0
+          $cred = NewKlant
+          $p = Start-Process -FilePath C:\t\ljpc-hulp-op-afstand-windows.exe -Credential $cred -LoadUserProfile -WorkingDirectory C:\t -PassThru
+          Start-Sleep -Seconds 25
           Procs
+          "consent.exe running: $([bool](Get-Process consent -ErrorAction SilentlyContinue))"
+          Shot "windows-standaardgebruiker-uac"
+          # the customer has no administrator password and closes the prompt
+          taskkill /f /im consent.exe 2>&1
+          Start-Sleep -Seconds 30
+          Procs
+          if ($p.HasExited) { "started process exited with code $($p.ExitCode)" }
           Shot "windows-standaardgebruiker-scherm"
           ShotWindows "windows-standaardgebruiker"
-          Start-Sleep -Seconds 20
-          Procs
           Logs
 
       - name: Install the msi
@@ -264,6 +295,53 @@ jobs:
           Start-Sleep -Seconds 25
           Shot "windows-smartscreen-scherm"
           Procs
+
+      - name: Connect to the customer
+        if: startsWith(matrix.mode, 'connect-')
+        env:
+          RS_KEY: ${{ secrets.RUSTDESK_SERVER_KEY }}
+        run: |
+          . C:\t\helpers.ps1
+          $tag = if ($env:MODE -eq 'connect-standard') { 'verbinden-standaardgebruiker' } else { 'verbinden-beheerder' }
+          if ($env:MODE -eq 'connect-standard') {
+            # no administrator rights: Windows refuses the elevation request at once
+            Set-ItemProperty 'HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\Policies\System' -Name ConsentPromptBehaviorUser -Value 0
+            $cred = NewKlant
+            Start-Process -FilePath C:\t\ljpc-hulp-op-afstand-windows.exe -Credential $cred -LoadUserProfile -WorkingDirectory C:\t
+          } else {
+            Start-Process explorer.exe -ArgumentList 'C:\t\ljpc-hulp-op-afstand-windows.exe'
+          }
+          Start-Sleep -Seconds 45
+          Procs
+          $cfg = Get-ChildItem C:\Users -Recurse -Force -Filter "$env:APP_NAME.toml" -ErrorAction SilentlyContinue | Where-Object { $_.DirectoryName -match '\\config$' } | Select-Object -First 1
+          $id = if ($cfg) { (Select-String -Path $cfg.FullName -Pattern "^id\s*=\s*'([0-9]+)'").Matches | ForEach-Object { $_.Groups[1].Value } | Select-Object -First 1 }
+          "customer config: $($cfg.FullName), id found: $([bool]$id)"
+          # the other side: a standard RustDesk 1.5.4 on our server, like the one Lars uses
+          Invoke-WebRequest -Uri https://github.com/rustdesk/rustdesk/releases/download/1.5.4/rustdesk-1.5.4-x86_64.exe -OutFile C:\t\rustdesk.exe
+          $d = Join-Path $env:APPDATA 'RustDesk\config'
+          New-Item -ItemType Directory -Force $d | Out-Null
+          Set-Content -Path (Join-Path $d 'RustDesk2.toml') -Encoding ascii -Value "rendezvous_server = '$($env:RS_HOST):21116'`nnat_type = 1`nserial = 0`n`n[options]`ncustom-rendezvous-server = '$($env:RS_HOST)'`nkey = '$($env:RS_KEY)'"
+          Set-Content -Path (Join-Path $d 'RustDesk_local.toml') -Encoding ascii -Value "[options]`nlang = 'nl'"
+          Start-Process -FilePath C:\t\rustdesk.exe -ArgumentList '--connect', $id
+          Start-Sleep -Seconds 30
+          Procs
+          AppWindows | Format-Table -AutoSize
+          Shot "windows-$tag-verzoek-scherm"
+          ShotWindows "windows-$tag-verzoek"
+          ShotWindows "windows-$tag-lars" '\\Local\\rustdesk\\|C:\\t\\rustdesk\.exe'
+          # click Accept in the connection window, like the customer
+          $cm = AppWindows | Where-Object { $_.Cm } | Select-Object -First 1
+          if ($cm) {
+            $x = [int]($cm.L + $cm.W / 4); $y = [int]($cm.T + $cm.H - 30)
+            "clicking Accept at $x,$y"
+            [Ljpc]::Click($x, $y)
+            Start-Sleep -Seconds 20
+            Procs
+            Shot "windows-$tag-verbonden-scherm"
+            ShotWindows "windows-$tag-verbonden"
+            ShotWindows "windows-$tag-verbonden-lars" '\\Local\\rustdesk\\|C:\\t\\rustdesk\.exe'
+          } else { "no connection window found" }
+          Logs
 
       - name: Upload screenshots
         if: always()
