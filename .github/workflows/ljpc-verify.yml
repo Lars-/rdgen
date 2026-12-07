@@ -30,10 +30,11 @@ jobs:
     if: inputs.windows
     name: windows-${{ matrix.mode }}
     runs-on: windows-latest
+    timeout-minutes: 30
     strategy:
       fail-fast: false
       matrix:
-        mode: [admin, limited, msi, silent-install, smartscreen]
+        mode: [admin, doubleclick, standard-user, msi, silent-install, smartscreen]
     defaults:
       run:
         shell: pwsh
@@ -45,18 +46,36 @@ jobs:
           Add-Type -AssemblyName System.Windows.Forms, System.Drawing
           Add-Type -TypeDefinition @"
           using System;
+          using System.Collections.Generic;
           using System.Runtime.InteropServices;
           public static class Ljpc {
             [DllImport("kernel32.dll", SetLastError=true)] static extern IntPtr OpenProcess(uint a, bool b, int pid);
             [DllImport("advapi32.dll", SetLastError=true)] static extern bool OpenProcessToken(IntPtr h, uint acc, out IntPtr t);
             [DllImport("advapi32.dll", SetLastError=true)] static extern bool GetTokenInformation(IntPtr t, int cls, out int info, int len, out int ret);
             [DllImport("kernel32.dll")] static extern bool CloseHandle(IntPtr h);
-            [DllImport("user32.dll")] public static extern bool SetForegroundWindow(IntPtr h);
+            public delegate bool EnumProc(IntPtr h, IntPtr l);
+            [DllImport("user32.dll")] static extern bool EnumWindows(EnumProc f, IntPtr l);
+            [DllImport("user32.dll")] static extern bool IsWindowVisible(IntPtr h);
+            [DllImport("user32.dll")] static extern uint GetWindowThreadProcessId(IntPtr h, out int pid);
+            [StructLayout(LayoutKind.Sequential)] public struct RECT { public int L, T, R, B; }
+            [DllImport("dwmapi.dll")] static extern int DwmGetWindowAttribute(IntPtr h, int a, out RECT r, int s);
             public static string Elevated(int pid) {
               IntPtr p = OpenProcess(0x1000, false, pid); if (p == IntPtr.Zero) return "?";
               IntPtr t; if (!OpenProcessToken(p, 0x0008, out t)) { CloseHandle(p); return "?"; }
               int e; int r; bool ok = GetTokenInformation(t, 20, out e, 4, out r);
               CloseHandle(t); CloseHandle(p); return ok ? (e != 0 ? "elevated" : "not-elevated") : "?";
+            }
+            public static List<int[]> Windows(int[] pids) {
+              var res = new List<int[]>();
+              var set = new HashSet<int>(pids);
+              EnumWindows((h, l) => {
+                int pid; GetWindowThreadProcessId(h, out pid);
+                if (set.Contains(pid) && IsWindowVisible(h)) {
+                  RECT r; if (DwmGetWindowAttribute(h, 9, out r, Marshal.SizeOf(typeof(RECT))) == 0 && r.R - r.L > 50 && r.B - r.T > 50)
+                    res.Add(new int[] { r.L, r.T, r.R - r.L, r.B - r.T });
+                }
+                return true; }, IntPtr.Zero);
+              return res;
             }
           }
           "@
@@ -71,6 +90,23 @@ jobs:
               Write-Host "screenshot $name ($($b.Width)x$($b.Height))"
             } catch { Write-Host "screenshot $name failed: $_" }
           }
+          function ShotWindows([string]$name) {
+            $pids = @(Get-CimInstance Win32_Process | Where-Object { $_.CommandLine -match 'hulp op afstand|hulpopafstand' } | ForEach-Object { [int]$_.ProcessId })
+            if ($pids.Count -eq 0) { Write-Host "no app process for $name"; return }
+            $i = 0
+            foreach ($w in [Ljpc]::Windows($pids)) {
+              try {
+                $bmp = New-Object System.Drawing.Bitmap $w[2], $w[3]
+                $g = [System.Drawing.Graphics]::FromImage($bmp)
+                $g.CopyFromScreen($w[0], $w[1], 0, 0, $bmp.Size)
+                $suffix = if ($i -eq 0) { '' } else { "-$i" }
+                $bmp.Save("C:\shots\$name-venster$suffix.png", [System.Drawing.Imaging.ImageFormat]::Png)
+                $g.Dispose(); $bmp.Dispose()
+                Write-Host "window screenshot $name-venster$suffix ($($w[0]),$($w[1]) $($w[2])x$($w[3]))"
+                $i++
+              } catch { Write-Host "window screenshot failed: $_" }
+            }
+          }
           function Procs {
             Get-CimInstance Win32_Process | Where-Object { $_.Name -match 'ljpc|hulp|rustdesk' -or $_.CommandLine -match 'hulp op afstand|hulpopafstand' } | ForEach-Object {
               $o = Invoke-CimMethod -InputObject $_ -MethodName GetOwner
@@ -79,9 +115,9 @@ jobs:
             }
           }
           function Logs {
-            $dirs = @("$env:APPDATA", "C:\Windows\System32\config\systemprofile\AppData\Roaming", "C:\Windows\ServiceProfiles\LocalService\AppData\Roaming")
+            $dirs = @("C:\Users", "C:\Windows\System32\config\systemprofile\AppData\Roaming", "C:\Windows\ServiceProfiles\LocalService\AppData\Roaming")
             foreach ($d in $dirs) {
-              Get-ChildItem -Path $d -Filter *.log -Recurse -ErrorAction SilentlyContinue | Where-Object { $_.FullName -match 'hulp|LJPc' } | ForEach-Object {
+              Get-ChildItem -Path $d -Filter *.log -Recurse -Force -ErrorAction SilentlyContinue | Where-Object { $_.FullName -match 'hulp|LJPc' } | ForEach-Object {
                 Write-Host "== $($_.FullName)"
                 Get-Content $_.FullName -ErrorAction SilentlyContinue | Where-Object { $_ -match 'portable|elevat|uac|run_as_system|Failed|error|register|rendezvous|install|service' -and $_ -notmatch 'password|key=' } | Select-Object -First 60
               }
@@ -94,7 +130,7 @@ jobs:
           . C:\t\helpers.ps1
           Get-ComputerInfo -Property OsName, OsVersion, OsBuildNumber | Format-List
           $lua = Get-ItemProperty 'HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\Policies\System'
-          "EnableLUA=$($lua.EnableLUA) ConsentPromptBehaviorAdmin=$($lua.ConsentPromptBehaviorAdmin) PromptOnSecureDesktop=$($lua.PromptOnSecureDesktop)"
+          "EnableLUA=$($lua.EnableLUA) ConsentPromptBehaviorAdmin=$($lua.ConsentPromptBehaviorAdmin) ConsentPromptBehaviorUser=$($lua.ConsentPromptBehaviorUser) PromptOnSecureDesktop=$($lua.PromptOnSecureDesktop)"
           "this shell: pid $PID session $((Get-Process -Id $PID).SessionId) $([Ljpc]::Elevated($PID)) user $env:USERNAME"
           [System.Windows.Forms.SystemInformation]::VirtualScreen
           Get-Culture | Select-Object Name
@@ -111,6 +147,7 @@ jobs:
           "exe: FileDescription='$($v.FileDescription)' ProductName='$($v.ProductName)' CompanyName='$($v.CompanyName)' FileVersion='$($v.FileVersion)'"
           "exe signature: $((Get-AuthenticodeSignature C:\t\ljpc-hulp-op-afstand-windows.exe).Status)"
           "msi signature: $((Get-AuthenticodeSignature C:\t\ljpc-hulp-op-afstand-windows.msi).Status)"
+          icacls C:\t /grant 'Users:(OI)(CI)RX' | Out-Null
 
       - name: Dutch
         run: |
@@ -121,29 +158,55 @@ jobs:
             New-Item -ItemType Directory -Force $d | Out-Null
             Set-Content -Path (Join-Path $d "${n}_local.toml") -Value "[options]`nlang = 'nl'" -Encoding ascii
           }
+          (New-Object -ComObject Shell.Application).MinimizeAll()
+          Start-Sleep -Seconds 2
 
       - name: Start as administrator
         if: matrix.mode == 'admin'
         run: |
           . C:\t\helpers.ps1
+          # like right click > Run as administrator: this shell is elevated
           Start-Process -FilePath C:\t\ljpc-hulp-op-afstand-windows.exe
           Start-Sleep -Seconds 40
           Procs
-          Shot "windows-admin-hoofdvenster"
+          Shot "windows-admin-scherm"
+          ShotWindows "windows-admin"
           Start-Sleep -Seconds 20
           Procs
-          Shot "windows-admin-hoofdvenster-later"
           Logs
 
-      - name: Start with a limited token
-        if: matrix.mode == 'limited'
+      - name: Start by double click
+        if: matrix.mode == 'doubleclick'
         run: |
           . C:\t\helpers.ps1
-          # Basic-user token: what a customer without admin rights (or who says no to UAC) runs with
-          Start-Process -FilePath runas.exe -ArgumentList '/trustlevel:0x20000', '"C:\t\ljpc-hulp-op-afstand-windows.exe"'
+          # explorer runs without elevation, like a customer who double-clicks the download;
+          # this runner approves UAC for administrators without asking (ConsentPromptBehaviorAdmin=0)
+          Start-Process explorer.exe -ArgumentList 'C:\t\ljpc-hulp-op-afstand-windows.exe'
           Start-Sleep -Seconds 40
           Procs
-          Shot "windows-beperkt-hoofdvenster"
+          Shot "windows-dubbelklik-scherm"
+          ShotWindows "windows-dubbelklik"
+          Start-Sleep -Seconds 20
+          Procs
+          Logs
+
+      - name: Start as a standard user
+        if: matrix.mode == 'standard-user'
+        run: |
+          . C:\t\helpers.ps1
+          # a customer without administrator rights: UAC cannot elevate this account
+          $chars = (48..57) + (65..90) + (97..122)
+          $pw = -join ($chars | Get-Random -Count 24 | ForEach-Object { [char]$_ }) + 'a1!'
+          $sec = ConvertTo-SecureString $pw -AsPlainText -Force
+          New-LocalUser -Name klant -Password $sec -PasswordNeverExpires | Out-Null
+          Add-LocalGroupMember -Group Users -Member klant
+          "klant is admin: $([bool](Get-LocalGroupMember -Group Administrators | Where-Object { $_.Name -match '\\klant$' }))"
+          $cred = New-Object System.Management.Automation.PSCredential('klant', $sec)
+          Start-Process -FilePath C:\t\ljpc-hulp-op-afstand-windows.exe -Credential $cred -LoadUserProfile -WorkingDirectory C:\t
+          Start-Sleep -Seconds 45
+          Procs
+          Shot "windows-standaardgebruiker-scherm"
+          ShotWindows "windows-standaardgebruiker"
           Start-Sleep -Seconds 20
           Procs
           Logs
@@ -152,23 +215,25 @@ jobs:
         if: matrix.mode == 'msi'
         run: |
           . C:\t\helpers.ps1
-          $p = Start-Process msiexec.exe -ArgumentList '/i', 'C:\t\ljpc-hulp-op-afstand-windows.msi', '/qn', '/l*v', 'C:\t\msi.log' -Wait -PassThru
+          $p = Start-Process msiexec.exe -ArgumentList '/i', 'C:\t\ljpc-hulp-op-afstand-windows.msi', '/qn', '/l*v', 'C:\t\msi.log' -PassThru
+          if (-not $p.WaitForExit(600000)) { "msiexec still running after 10 minutes" }
           "msiexec exit code: $($p.ExitCode)"
-          Get-Content C:\t\msi.log | Select-String -Pattern 'Return value 3|error|Product:|Installation success|installed successfully' | Select-Object -First 40
+          Get-Content C:\t\msi.log | Select-String -Pattern 'Return value 3|error 1|Product:|Installation success|installed successfully|completed successfully' | Select-Object -First 40
           Get-Service | Where-Object { $_.Name -match 'ljpc|hulp|rustdesk' -or $_.DisplayName -match 'ljpc|hulp|rustdesk' } | Format-Table Name, DisplayName, Status, StartType -AutoSize
-          Get-CimInstance Win32_Service | Where-Object { $_.Name -match 'ljpc|hulp|rustdesk' } | Select-Object Name, StartName, PathName | Format-List
+          Get-CimInstance Win32_Service | Where-Object { $_.Name -match 'ljpc|hulp|rustdesk' -or $_.DisplayName -match 'ljpc|hulp|rustdesk' } | Select-Object Name, StartName, PathName | Format-List
           Get-ChildItem 'C:\Program Files' | Where-Object { $_.Name -match 'ljpc|hulp|rustdesk' } | ForEach-Object { $_.FullName; Get-ChildItem $_.FullName -Filter *.exe | Select-Object -ExpandProperty Name }
           Get-ChildItem 'HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall' | Where-Object { $_.PSChildName -match 'ljpc|hulp|rustdesk' -or (Get-ItemProperty $_.PSPath).DisplayName -match 'ljpc|hulp|rustdesk' } | ForEach-Object { $_.PSChildName; Get-ItemProperty $_.PSPath | Select-Object DisplayName, DisplayVersion, InstallLocation | Format-List }
           Start-Sleep -Seconds 20
           Procs
           Shot "windows-msi-na-installatie"
-          $exe = Get-ChildItem 'C:\Program Files' -Recurse -Filter *.exe -ErrorAction SilentlyContinue | Where-Object { $_.DirectoryName -match 'ljpc|hulp' -and $_.Name -notmatch 'broker|uninst' } | Select-Object -First 1
+          $exe = Get-ChildItem 'C:\Program Files' -Recurse -Filter *.exe -ErrorAction SilentlyContinue | Where-Object { $_.DirectoryName -match 'ljpc|hulp' -and $_.Name -notmatch 'broker|uninst|printer' } | Select-Object -First 1
           if ($exe) {
             "starting $($exe.FullName)"
-            Start-Process -FilePath $exe.FullName
+            Start-Process explorer.exe -ArgumentList "`"$($exe.FullName)`""
             Start-Sleep -Seconds 30
             Procs
-            Shot "windows-msi-hoofdvenster"
+            Shot "windows-msi-scherm"
+            ShotWindows "windows-msi"
           }
           Logs
 
@@ -177,11 +242,16 @@ jobs:
         run: |
           . C:\t\helpers.ps1
           $p = Start-Process -FilePath C:\t\ljpc-hulp-op-afstand-windows.exe -ArgumentList '--silent-install' -RedirectStandardOutput C:\t\out.txt -RedirectStandardError C:\t\err.txt -PassThru
-          $p | Wait-Process -Timeout 180 -ErrorAction SilentlyContinue
-          "exit: $($p.HasExited) $($p.ExitCode)"
+          $p | Wait-Process -Timeout 120 -ErrorAction SilentlyContinue
+          for ($i = 0; $i -lt 60; $i++) {
+            if (-not (Get-CimInstance Win32_Process | Where-Object { $_.CommandLine -match '--silent-install|_install\.bat' })) { break }
+            Start-Sleep -Seconds 5
+          }
+          "silent install finished after about $($i * 5) s"
           Get-Content C:\t\out.txt, C:\t\err.txt -ErrorAction SilentlyContinue | Where-Object { $_ -notmatch 'password' }
-          Shot "windows-exe-installeren"
+          Shot "windows-exe-installeren-scherm"
           Get-Service | Where-Object { $_.Name -match 'ljpc|hulp|rustdesk' -or $_.DisplayName -match 'ljpc|hulp|rustdesk' } | Format-Table Name, DisplayName, Status -AutoSize
+          Get-ChildItem 'C:\Program Files' | Where-Object { $_.Name -match 'ljpc|hulp|rustdesk' } | Select-Object -ExpandProperty FullName
           Procs
           Logs
 
@@ -190,11 +260,9 @@ jobs:
         run: |
           . C:\t\helpers.ps1
           Set-Content -Path C:\t\ljpc-hulp-op-afstand-windows.exe -Stream Zone.Identifier -Value "[ZoneTransfer]`r`nZoneId=3`r`nHostUrl=https://resources.ljpc.network/hulp-op-afstand/ljpc-hulp-op-afstand-windows.exe"
-          Get-MpPreference -ErrorAction SilentlyContinue | Select-Object -Property EnableNetworkProtection
-          Get-ItemProperty 'HKLM:\SOFTWARE\Policies\Microsoft\Windows\System' -ErrorAction SilentlyContinue | Select-Object EnableSmartScreen
           Start-Process explorer.exe -ArgumentList 'C:\t\ljpc-hulp-op-afstand-windows.exe'
           Start-Sleep -Seconds 25
-          Shot "windows-gedownload-starten"
+          Shot "windows-smartscreen-scherm"
           Procs
 
       - name: Upload screenshots
@@ -210,6 +278,7 @@ jobs:
     if: inputs.macos
     name: macos-${{ matrix.arch }}
     runs-on: ${{ matrix.os }}
+    timeout-minutes: 30
     strategy:
       fail-fast: false
       matrix:
@@ -269,21 +338,21 @@ jobs:
           sleep 3
 
       - name: First start
+        timeout-minutes: 8
         run: |
           shot() { if screencapture -x "$RUNNER_TEMP/shots/$1.png"; then echo "screenshot $1"; else echo "screenshot $1 failed"; fi; }
+          limit() { perl -e 'alarm shift; exec @ARGV' "$@"; }
           open "$APPI"
           sleep 12
           shot "mac-${{ matrix.arch }}-eerste-keer-openen"
           pgrep -fl "hulp op afstand" || echo "app not running yet"
           # the dialog asks to confirm opening a downloaded app; accept it like the customer would
-          osascript -e 'tell application "System Events" to tell process "CoreServicesUIAgent" to get name of every button of window 1' 2>&1 || true
-          if ! osascript -e 'tell application "System Events" to tell process "CoreServicesUIAgent" to click button "Open" of window 1' 2>&1; then
-            if ! osascript -e 'tell application "System Events" to tell process "CoreServicesUIAgent" to click button 2 of window 1' 2>&1; then
-              echo "could not click the dialog, removing quarantine instead"
-              killall CoreServicesUIAgent 2>/dev/null || true
-              xattr -dr com.apple.quarantine "$APPI" || true
-              open "$APPI" || true
-            fi
+          limit 30 osascript -e 'tell application "System Events" to tell process "CoreServicesUIAgent" to get name of every button of window 1' 2>&1 || echo "could not read the dialog"
+          if ! limit 30 osascript -e 'tell application "System Events" to tell process "CoreServicesUIAgent" to click button "Open" of window 1' 2>&1; then
+            echo "could not click the dialog, removing quarantine instead"
+            killall CoreServicesUIAgent 2>/dev/null || true
+            xattr -dr com.apple.quarantine "$APPI" || true
+            open "$APPI" || true
           fi
           sleep 20
           pgrep -fl "hulp op afstand" || echo "app not running"
@@ -292,6 +361,7 @@ jobs:
           shot "mac-${{ matrix.arch }}-hoofdvenster-later"
 
       - name: Privacy settings
+        timeout-minutes: 3
         run: |
           shot() { if screencapture -x "$RUNNER_TEMP/shots/$1.png"; then echo "screenshot $1"; else echo "screenshot $1 failed"; fi; }
           open "x-apple.systempreferences:com.apple.settings.PrivacySecurity.extension?Privacy_ScreenCapture"
