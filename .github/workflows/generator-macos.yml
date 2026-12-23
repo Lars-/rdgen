@@ -65,7 +65,7 @@ jobs:
         job:
           - {
               target: x86_64-apple-darwin,
-              os: macos-15-intel, #macos-latest or macos-14 use M1 now, https://docs.github.com/en/actions/using-github-hosted-runners/about-github-hosted-runners/about-github-hosted-runners#:~:text=14%20GB-,macos%2Dlatest%20or%20macos%2D14,-The%20macos%2Dlatestlabel
+              os: macos-26-intel, #macos-latest or macos-14 use M1 now, https://docs.github.com/en/actions/using-github-hosted-runners/about-github-hosted-runners/about-github-hosted-runners#:~:text=14%20GB-,macos%2Dlatest%20or%20macos%2D14,-The%20macos%2Dlatestlabel
               extra-build-args: "",
               extra-cargo-features: "",
               arch: x86_64,
@@ -406,9 +406,10 @@ jobs:
       - name: Install build runtime
         run: |
           # Homebrew has no prebuilt llvm for Intel any more and would compile it for hours;
-          # the runner image already carries llvm@18, which is enough for bindgen
+          # the runner image already carries one (macos-15: llvm@18, macos-26: llvm@20), enough for bindgen
           if [ "$(uname -m)" = "x86_64" ]; then
-            LLVM="$(brew --prefix llvm@18)"
+            for v in 18 20 22; do LLVM="$(brew --prefix)/opt/llvm@$v"; [ -f "$LLVM/lib/libclang.dylib" ] && break; done
+            echo "using $LLVM"
             test -f "$LLVM/lib/libclang.dylib"
             echo "LIBCLANG_PATH=$LLVM/lib" >> "$GITHUB_ENV"
           else
