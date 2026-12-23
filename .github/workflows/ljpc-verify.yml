@@ -21,7 +21,7 @@ on:
       windows_modes:
         description: 'Windows modes as a JSON list'
         type: string
-        default: '["admin", "standard-user", "msi", "silent-install", "install-button", "smartscreen", "connect-admin", "connect-standard", "msi-over-149", "msi-over-154"]'
+        default: '["admin", "standard-user", "msi", "silent-install", "install-button", "smartscreen", "connect-admin", "connect-standard", "msi-over-live", "exe-over-live"]'
 
 permissions:
   contents: read
@@ -604,6 +604,30 @@ jobs:
             }
           }
 
+      - name: Install the exe over the live exe
+        if: matrix.mode == 'exe-over-live'
+        run: |
+          . C:\t\helpers.ps1
+          $old = 'C:\t\ljpc-hulp-op-afstand-windows-oud-live.exe'
+          Invoke-WebRequest -Uri "$env:BASE_URL/$(Split-Path $old -Leaf)" -OutFile $old
+          foreach ($exe in $old, 'C:\t\ljpc-hulp-op-afstand-windows.exe') {
+            "== $exe"
+            $p = Start-Process -FilePath $exe -ArgumentList '--silent-install' -PassThru
+            if (-not $p.WaitForExit(300000)) { "still running after 5 minutes" }
+            Start-Sleep -Seconds 40
+            InstallState
+            $installed = "C:\Program Files\$env:APP_NAME\$env:APP_NAME.exe"
+            if (Test-Path $installed) {
+              Start-Process -FilePath $installed -ArgumentList '--get-id' -RedirectStandardOutput C:\t\id.txt -Wait
+              "ID: $(Get-Content C:\t\id.txt)"
+              Get-FileHash $installed | Select-Object -ExpandProperty Hash
+            }
+          }
+          Procs
+          (New-Object -ComObject Shell.Application).MinimizeAll()
+          Start-Sleep -Seconds 3
+          Shot "windows-exe-over-live-bureaublad"
+
       - name: Upload screenshots
         if: always()
         uses: actions/upload-artifact@v7
@@ -659,6 +683,17 @@ jobs:
           xattr -w com.apple.quarantine "0081;$(printf %x "$(date +%s)");Safari;$(uuidgen)" "$APPI"
           plutil -p "$APPI/Contents/Info.plist" | grep -E 'CFBundle(Name|DisplayName|Executable|Identifier|ShortVersionString)'
           ls -la "$APPI/Contents/MacOS" "$APPI/Contents/Resources" | head -40
+
+      - name: Name shown to people
+        run: |
+          # Finder, Dock and Launchpad use the localized name; the file itself keeps the technical one
+          for lang in nl en de; do
+            printf '%s\n' 'import Foundation' 'print(FileManager.default.displayName(atPath: CommandLine.arguments[1]))' > "$RUNNER_TEMP/name.swift"
+            [ -x "$RUNNER_TEMP/name" ] || swiftc "$RUNNER_TEMP/name.swift" -o "$RUNNER_TEMP/name"
+            echo "$lang: $("$RUNNER_TEMP/name" "$APPI" -AppleLanguages "($lang)")"
+          done
+          open -R "$APPI"; sleep 5
+          screencapture -x "$RUNNER_TEMP/shots/mac-${{ matrix.arch }}-finder.png" || true
 
       - name: Gatekeeper on the app
         run: |
@@ -718,7 +753,7 @@ jobs:
             '  usleep(200000)' '}' > "$RUNNER_TEMP/click.swift"
           limit 120 swiftc -O "$RUNNER_TEMP/click.swift" -o "$RUNNER_TEMP/click"
           # where the app window is, then the Configure button in the pink card, like the customer clicks it
-          GEOM=$(limit 30 osascript -e 'tell application "System Events" to tell (first process whose name contains "hulp-op-afstand") to get {position, size} of window 1' 2>&1) || true
+          GEOM=$(limit 30 osascript -e 'tell application "System Events" to tell (first process whose name contains "hulp") to get {position, size} of window 1' 2>&1) || true
           echo "window: $GEOM"
           IFS=', ' read -r WX WY WW WH <<<"$GEOM"
           if [[ "$WX" =~ ^[0-9]+$ ]]; then
