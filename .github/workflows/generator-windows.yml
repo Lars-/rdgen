@@ -688,6 +688,13 @@ jobs:
           magick ./res/icon.png -resize 48x48 ./rustdesk/data/flutter_assets/assets/icon.png
           cp ./res/icon.ico ./rustdesk/data/flutter_assets/assets/icon.ico
 
+      - name: LJPc icon for shortcuts
+        if: env.shownname != ''
+        shell: bash
+        run: |
+          # the name must match get_custom_icon() as patched by .github/ljpc/apply.py
+          cp ./res/icon.ico ./rustdesk/data/flutter_assets/assets/hulp-op-afstand-2.ico
+
       - name: logo stuff
         if: ${{ env.logolink_url != 'false' }}
         uses: nick-fields/retry@v4

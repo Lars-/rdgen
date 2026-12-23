@@ -104,6 +104,11 @@ def source():
     edit_fn(win, "fn get_create_service(",
             ("    if stop {\n", "    if stop {\n    " + shown, 1), (tray, "{display_name} Tray.lnk", 2),
             ('", app_name = crate::get_app_name())\n    } else {', '")\n    } else {', 1))
+    # Windows caches icons by path: a new file name makes shortcuts show the new icon right after an update.
+    # Change this name (and the copy step in generator-windows.yml) whenever the icon changes.
+    edit(win, ('"data\\\\flutter_assets\\\\assets\\\\icon.ico"', '"data\\\\flutter_assets\\\\assets\\\\hulp-op-afstand-2.ico"', 1))
+    edit("flutter/lib/desktop/pages/install_page.dart",
+         ("'Install {$appName} Printer'", f"'Install {{{SHOWN}}} Printer'", 1))
     # msi installations are found by their name in the list of installed apps: accept the old and the new one
     edit("src/platform/windows/msi_registry.rs", (
         "Ok(display_name) => Ok(display_name.eq_ignore_ascii_case(app_name)),",
