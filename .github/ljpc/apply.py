@@ -109,6 +109,53 @@ def source():
     edit(win, ('"data\\\\flutter_assets\\\\assets\\\\icon.ico"', '"data\\\\flutter_assets\\\\assets\\\\hulp-op-afstand-2.ico"', 1))
     edit("flutter/lib/desktop/pages/install_page.dart",
          ("'Install {$appName} Printer'", f"'Install {{{SHOWN}}} Printer'", 1))
+    # First start: install at once (Lars, 2026-12-23), so the customer finds the app back later and keeps the ID.
+    # The app itself asks Windows for permission, so the prompt says "Hulp op afstand" by LJPc and not cmd.exe.
+    # The installer closes every running copy; keep=<pid> spares the copy that waits here to open the installed app.
+    # Refused or not allowed: the app starts without installation and does not ask a second time.
+    edit(win, ("pub fn is_installed() -> bool {\n", '''pub fn install_on_first_start() -> ResultType<()> {
+    let exe = std::env::current_exe()?;
+    let args = format!("--silent-install keep={}", get_current_pid());
+    let process = installer_shell::launch_elevated(&exe, &args, true)?;
+    process.wait()?;
+    if !is_installed() {
+        bail!("the installer ended without an installed app");
+    }
+    std::thread::sleep(std::time::Duration::from_secs(1));
+    let (_, _, _, installed) = get_install_info();
+    std::process::Command::new(installed).spawn()?;
+    Ok(())
+}
+
+pub fn is_installed() -> bool {
+''', 1))
+    edit_fn(win, "fn get_before_uninstall(", (
+        '        format!(" /FI \\"PID ne {}\\"", get_current_pid())\n',
+        '        let waiting = std::env::args()\n'
+        '            .find_map(|arg| arg.strip_prefix("keep=").and_then(|pid| pid.parse::<u32>().ok()))\n'
+        '            .map(|pid| format!(" /FI \\"PID ne {pid}\\""))\n'
+        '            .unwrap_or_default();\n'
+        '        format!(" /FI \\"PID ne {}\\"{waiting}", get_current_pid())\n', 1))
+    edit("src/core_main.rs", ("    hbb_common::init_log(false, &log_name);\n", '''    hbb_common::init_log(false, &log_name);
+
+    #[cfg(windows)]
+    if std::env::args().len() == 1
+        && std::env::var_os("LJPC_INSTALL_ASKED").is_none()
+        && !config::is_disable_installation()
+        && !crate::platform::is_installed()
+    {
+        // inherited by every process started from here, so the question comes once
+        std::env::set_var("LJPC_INSTALL_ASKED", "1");
+        match crate::platform::windows::install_on_first_start() {
+            Ok(()) => return None,
+            Err(err) => {
+                log::warn!("Not installed on first start, running without installation: {err:#}");
+                _is_quick_support = false;
+                crate::portable_service::client::set_quick_support(false);
+            }
+        }
+    }
+''', 1))
     # msi installations are found by their name in the list of installed apps: accept the old and the new one
     edit("src/platform/windows/msi_registry.rs", (
         "Ok(display_name) => Ok(display_name.eq_ignore_ascii_case(app_name)),",

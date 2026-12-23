@@ -21,7 +21,7 @@ on:
       windows_modes:
         description: 'Windows modes as a JSON list'
         type: string
-        default: '["admin", "standard-user", "msi", "silent-install", "install-button", "smartscreen", "connect-admin", "connect-standard", "msi-over-live", "exe-over-live"]'
+        default: '["admin", "standard-user", "msi", "silent-install", "install-button", "smartscreen", "connect-admin", "connect-standard", "msi-over-live", "exe-over-live", "first-start", "first-start-klant"]'
 
 permissions:
   contents: read
@@ -452,7 +452,8 @@ jobs:
         if: matrix.mode == 'install-button'
         run: |
           . C:\t\helpers.ps1
-          Start-Process explorer.exe -ArgumentList 'C:\t\ljpc-hulp-op-afstand-windows.exe'
+          # a normal first start installs at once; --noinstall shows the app as after a refusal
+          Start-Process -FilePath C:\t\ljpc-hulp-op-afstand-windows.exe -ArgumentList '--noinstall'
           Start-Sleep -Seconds 40
           Procs
           $w = AppWindows | Where-Object { -not $_.Cm } | Sort-Object { $_.W * $_.H } -Descending | Select-Object -First 1
@@ -603,6 +604,42 @@ jobs:
               Signatures @(Get-ChildItem $d -File | Where-Object { $_.Extension -in '.exe', '.dll' } | ForEach-Object { $_.FullName })
             }
           }
+
+      - name: First start installs at once
+        if: startsWith(matrix.mode, 'first-start')
+        run: |
+          . C:\t\helpers.ps1
+          if ($env:MODE -eq 'first-start-klant') {
+            # a customer without administrator rights, somebody types the administrator password
+            Set-ItemProperty 'HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\Policies\System' -Name ConsentPromptBehaviorUser -Value 3
+            Set-ItemProperty 'HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\Policies\System' -Name PromptOnSecureDesktop -Value 0
+            $plain = "Aa1" + [guid]::NewGuid().ToString('N').Substring(0, 16)
+            net user $env:USERNAME $plain | Out-Null
+            $cred = NewKlant
+            StartAsKlant $cred
+            Shot "windows-$env:MODE-vraag"
+            [System.Windows.Forms.SendKeys]::SendWait($plain)
+            Start-Sleep -Seconds 1
+            [System.Windows.Forms.SendKeys]::SendWait('%y')
+          } else {
+            Start-Process explorer.exe -ArgumentList 'C:\t\ljpc-hulp-op-afstand-windows.exe'
+          }
+          Watch 50
+          InstallState
+          Procs
+          $gui = @(Get-CimInstance Win32_Process | Where-Object { $_.ExecutablePath -eq "C:\Program Files\$env:APP_NAME\$env:APP_NAME.exe" -and $_.CommandLine -notmatch '\s--' })
+          "installed app open: $($gui.Count), owner: $(($gui | ForEach-Object { (Invoke-CimMethod -InputObject $_ -MethodName GetOwner).User }) -join ',')"
+          "still running from the download: $(@(Get-CimInstance Win32_Process | Where-Object { $_.ExecutablePath -match 'AppData.Local.ljpc' }).Count)"
+          "consent.exe running: $([bool](Get-Process consent -ErrorAction SilentlyContinue))"
+          Shot "windows-$env:MODE-scherm"
+          ShotWindows "windows-$env:MODE"
+          # the customer closes it, forgets it and opens the download again
+          $gui | ForEach-Object { Stop-Process -Id $_.ProcessId -Force }
+          Start-Process explorer.exe -ArgumentList 'C:\t\ljpc-hulp-op-afstand-windows.exe'
+          Watch 20
+          "after opening the download again, consent.exe running: $([bool](Get-Process consent -ErrorAction SilentlyContinue))"
+          Shot "windows-$env:MODE-opnieuw-scherm"
+          Logs
 
       - name: Install the exe over the live exe
         if: matrix.mode == 'exe-over-live'
