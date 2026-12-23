@@ -21,7 +21,7 @@ on:
       windows_modes:
         description: 'Windows modes as a JSON list'
         type: string
-        default: '["admin", "standard-user", "msi", "silent-install", "install-button", "smartscreen", "connect-admin", "connect-standard", "msi-over-live", "exe-over-live", "first-start", "first-start-klant"]'
+        default: '["admin", "standard-user", "msi", "silent-install", "install-button", "smartscreen", "connect-admin", "connect-standard", "msi-over-live", "exe-over-live", "first-start", "first-start-klant", "first-start-weigeren"]'
 
 permissions:
   contents: read
@@ -609,8 +609,8 @@ jobs:
         if: startsWith(matrix.mode, 'first-start')
         run: |
           . C:\t\helpers.ps1
-          if ($env:MODE -eq 'first-start-klant') {
-            # a customer without administrator rights, somebody types the administrator password
+          if ($env:MODE -ne 'first-start') {
+            # a customer without administrator rights: somebody types the administrator password, or refuses
             Set-ItemProperty 'HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\Policies\System' -Name ConsentPromptBehaviorUser -Value 3
             Set-ItemProperty 'HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\Policies\System' -Name PromptOnSecureDesktop -Value 0
             $plain = "Aa1" + [guid]::NewGuid().ToString('N').Substring(0, 16)
@@ -618,9 +618,15 @@ jobs:
             $cred = NewKlant
             StartAsKlant $cred
             Shot "windows-$env:MODE-vraag"
-            [System.Windows.Forms.SendKeys]::SendWait($plain)
-            Start-Sleep -Seconds 1
-            [System.Windows.Forms.SendKeys]::SendWait('%y')
+            # the UAC window only takes keys from a process of SYSTEM on the same desktop
+            Invoke-WebRequest -Uri https://live.sysinternals.com/PsExec64.exe -OutFile C:\t\psexec.exe
+            if ((Get-AuthenticodeSignature C:\t\psexec.exe).SignerCertificate.Subject -notmatch 'O=Microsoft Corporation') { throw 'psexec is not signed by Microsoft' }
+            $keys = if ($env:MODE -eq 'first-start-klant') { "[System.Windows.Forms.SendKeys]::SendWait('$plain'); Start-Sleep 1; [System.Windows.Forms.SendKeys]::SendWait('%y')" } else { "[System.Windows.Forms.SendKeys]::SendWait('{ESC}')" }
+            Set-Content C:\t\keys.ps1 "Add-Type -AssemblyName System.Windows.Forms; (New-Object -ComObject WScript.Shell).AppActivate((Get-Process consent).Id); Start-Sleep 1; $keys"
+            $session = (Get-Process -Id $PID).SessionId
+            $k = Start-Process C:\t\psexec.exe -ArgumentList "-accepteula -nobanner -s -i $session powershell.exe -NoProfile -ExecutionPolicy Bypass -File C:\t\keys.ps1" -PassThru -Wait
+            "keys sent to the UAC window, exit code $($k.ExitCode)"
+            Remove-Item C:\t\keys.ps1
           } else {
             Start-Process explorer.exe -ArgumentList 'C:\t\ljpc-hulp-op-afstand-windows.exe'
           }
@@ -631,6 +637,9 @@ jobs:
           "installed app open: $($gui.Count), owner: $(($gui | ForEach-Object { (Invoke-CimMethod -InputObject $_ -MethodName GetOwner).User }) -join ',')"
           "still running from the download: $(@(Get-CimInstance Win32_Process | Where-Object { $_.ExecutablePath -match 'AppData.Local.ljpc' }).Count)"
           "consent.exe running: $([bool](Get-Process consent -ErrorAction SilentlyContinue))"
+          $installed = Test-Path "C:\Program Files\$env:APP_NAME\$env:APP_NAME.exe"
+          $portable = @(Get-CimInstance Win32_Process | Where-Object { $_.ExecutablePath -match 'AppData.Local.ljpc' }).Count
+          $asking = [bool](Get-Process consent -ErrorAction SilentlyContinue)
           Shot "windows-$env:MODE-scherm"
           ShotWindows "windows-$env:MODE"
           # the customer closes it, forgets it and opens the download again
@@ -639,7 +648,13 @@ jobs:
           Watch 20
           "after opening the download again, consent.exe running: $([bool](Get-Process consent -ErrorAction SilentlyContinue))"
           Shot "windows-$env:MODE-opnieuw-scherm"
+          Procs
           Logs
+          if ($env:MODE -eq 'first-start-weigeren') {
+            if ($installed -or $asking -or $portable -eq 0) { throw "refused, but installed=$installed, second question=$asking, running from the download=$portable" }
+          } elseif (-not $installed -or $asking -or $gui.Count -ne 1 -or $portable -ne 0) {
+            throw "not installed at once: installed=$installed, question open=$asking, installed app open=$($gui.Count), running from the download=$portable"
+          }
 
       - name: Install the exe over the live exe
         if: matrix.mode == 'exe-over-live'
