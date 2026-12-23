@@ -23,6 +23,11 @@ on:
         type: string
         default: '["admin", "standard-user", "msi", "silent-install", "install-button", "smartscreen", "connect-admin", "connect-standard", "msi-over-live", "exe-over-live", "first-start", "first-start-klant", "first-start-weigeren", "first-start-over-live"]'
 
+      macos_jobs:
+        description: 'macOS machines as a JSON list'
+        type: string
+        default: '[{"os": "macos-15", "arch": "arm64", "file": "ljpc-hulp-op-afstand-mac-apple-silicon.dmg"}, {"os": "macos-26-intel", "arch": "x86_64", "file": "ljpc-hulp-op-afstand-mac-intel.dmg"}]'
+
 permissions:
   contents: read
 
@@ -712,9 +717,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        include:
-          - { os: macos-15, arch: arm64, file: ljpc-hulp-op-afstand-mac-apple-silicon.dmg }
-          - { os: macos-15-intel, arch: x86_64, file: ljpc-hulp-op-afstand-mac-intel.dmg }
+        include: ${{ fromJSON(inputs.macos_jobs) }}
     steps:
       - name: Machine
         run: |
