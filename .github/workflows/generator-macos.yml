@@ -571,6 +571,23 @@ jobs:
         run: |
           mkdir -p ./build/macos/Build/Products/Release/RustDesk.app/Contents/MacOS
 
+      # people see "Hulp op afstand"; files, services and folders keep the technical name, see .github/ljpc/apply.py
+      - name: Checkout LJPc branding
+        if: env.appname == 'LJPc-hulp-op-afstand'
+        uses: actions/checkout@v7
+        with:
+          repository: ${{ github.repository }}
+          ref: ${{ github.sha }}
+          path: ljpc-branding
+          sparse-checkout: .github/ljpc
+
+      - name: Apply LJPc display name and icons
+        if: env.appname == 'LJPc-hulp-op-afstand'
+        shell: bash
+        run: |
+          python3 ljpc-branding/.github/ljpc/apply.py source
+          echo "shownname=Hulp op afstand" >> "$GITHUB_ENV"
+
       - name: Build rustdesk
         run: |
           if [ "${{ matrix.job.target }}" = "aarch64-apple-darwin" ]; then
@@ -677,6 +694,12 @@ jobs:
           echo "appname=$DISPLAY_NAME" >> "$GITHUB_ENV"
           ls -la "$DISPLAY_NAME.app/Contents/MacOS"
 
+      - name: Show the LJPc display name under the icon
+        if: env.shownname != ''
+        shell: bash
+        run: |
+          python3 ljpc-branding/.github/ljpc/apply.py bundle "flutter/build/macos/Build/Products/Release/${{ env.appname }}.app"
+
       - name: Sign macOS app bundle
         if: env.MACOS_P12_BASE64 != ''
         shell: bash
@@ -780,7 +803,7 @@ jobs:
           fi
           echo "Creating DMG for ${{ env.appname }}.app"
           create-dmg \
-            --volname "${{ env.appname }}" \
+            --volname "${{ env.shownname || env.appname }}" \
             --window-pos 200 120 \
             --window-size 800 400 \
             --icon-size 100 \

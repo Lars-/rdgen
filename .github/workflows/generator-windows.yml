@@ -601,6 +601,23 @@ jobs:
             Write-Host "Error: printer-adapter folder not found in repository."
           }
 
+      # people see "Hulp op afstand"; files, services and folders keep the technical name, see .github/ljpc/apply.py
+      - name: Checkout LJPc branding
+        if: env.appname == 'LJPc-hulp-op-afstand'
+        uses: actions/checkout@v7
+        with:
+          repository: ${{ github.repository }}
+          ref: ${{ github.sha }}
+          path: ljpc-branding
+          sparse-checkout: .github/ljpc
+
+      - name: Apply LJPc display name and icons
+        if: env.appname == 'LJPc-hulp-op-afstand'
+        shell: bash
+        run: |
+          python ljpc-branding/.github/ljpc/apply.py source
+          echo "shownname=Hulp op afstand" >> "$GITHUB_ENV"
+
       - name: Build rustdesk
         run: |
           # Windows: build RustDesk
@@ -895,7 +912,7 @@ jobs:
           certificate-profile-name: ${{ vars.AZURE_SIGNING_PROFILE }}
           files: ${{ steps.sign-outer-list.outputs.files }}
           # shown as the program name in the UAC prompt of the msi
-          description: ${{ env.appname }}
+          description: ${{ env.shownname || env.appname }}
           file-digest: SHA256
           timestamp-rfc3161: ${{ env.AZ_SIGN_TIMESTAMP }}
           timestamp-digest: SHA256
