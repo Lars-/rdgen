@@ -21,7 +21,7 @@ on:
       windows_modes:
         description: 'Windows modes as a JSON list'
         type: string
-        default: '["admin", "standard-user", "msi", "silent-install", "install-button", "smartscreen", "connect-admin", "connect-standard", "msi-over-live", "exe-over-live", "first-start", "first-start-klant", "first-start-weigeren"]'
+        default: '["admin", "standard-user", "msi", "silent-install", "install-button", "smartscreen", "connect-admin", "connect-standard", "msi-over-live", "exe-over-live", "first-start", "first-start-klant", "first-start-weigeren", "first-start-over-live"]'
 
 permissions:
   contents: read
@@ -590,6 +590,7 @@ jobs:
             ShotWindows "windows-$tag-klant-verbonden" "$($env:APP_NAME).*--cm"
           } else { "no connection window found" }
           Logs
+          if (-not $cm) { throw "the customer did not get a connection request" }
 
       - name: Signatures
         if: always() && (matrix.mode == 'admin' || matrix.mode == 'msi' || matrix.mode == 'install-button')
@@ -609,7 +610,14 @@ jobs:
         if: startsWith(matrix.mode, 'first-start')
         run: |
           . C:\t\helpers.ps1
-          if ($env:MODE -ne 'first-start') {
+          if ($env:MODE -eq 'first-start-over-live') {
+            # a customer who installed the old version earlier
+            Invoke-WebRequest -Uri "$env:BASE_URL/ljpc-hulp-op-afstand-windows-oud-live.exe" -OutFile C:\t\oud.exe
+            Start-Process C:\t\oud.exe -ArgumentList '--silent-install' -Wait
+            Start-Sleep -Seconds 40
+            InstallState
+          }
+          if ($env:MODE -in 'first-start-klant', 'first-start-weigeren') {
             # a customer without administrator rights: somebody types the administrator password, or refuses
             Set-ItemProperty 'HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\Policies\System' -Name ConsentPromptBehaviorUser -Value 3
             Set-ItemProperty 'HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\Policies\System' -Name PromptOnSecureDesktop -Value 0
@@ -649,12 +657,17 @@ jobs:
           "after opening the download again, consent.exe running: $([bool](Get-Process consent -ErrorAction SilentlyContinue))"
           Shot "windows-$env:MODE-opnieuw-scherm"
           Procs
+          $again = @(Get-CimInstance Win32_Process | Where-Object { $_.ExecutablePath -match "\\$env:APP_NAME\.exe$" -and $_.CommandLine -notmatch '\s--' } | ForEach-Object { $_.ExecutablePath }) -join ', '
           Logs
           if ($env:MODE -eq 'first-start-weigeren') {
             if ($installed -or $asking -or $portable -eq 0) { throw "refused, but installed=$installed, second question=$asking, running from the download=$portable" }
           } elseif (-not $installed -or $asking -or $gui.Count -ne 1 -or $portable -ne 0) {
             throw "not installed at once: installed=$installed, question open=$asking, installed app open=$($gui.Count), running from the download=$portable"
           }
+          if (-not $again -or $again -match 'AppData') { throw "opened again, but this runs: $again" }
+          $v = (Get-Item "C:\Program Files\$env:APP_NAME\$env:APP_NAME.exe").VersionInfo.ProductVersion
+          $new = (Get-Item C:\t\ljpc-hulp-op-afstand-windows.exe).VersionInfo.ProductVersion
+          "installed version $v, download $new"
 
       - name: Install the exe over the live exe
         if: matrix.mode == 'exe-over-live'

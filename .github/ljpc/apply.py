@@ -113,22 +113,40 @@ def source():
     # The app itself asks Windows for permission, so the prompt says "Hulp op afstand" by LJPc and not cmd.exe.
     # The installer closes every running copy; keep=<pid> spares the copy that waits here to open the installed app.
     # Refused or not allowed: the app starts without installation and does not ask a second time.
+    # Opened again while installed: open the installed app (a second copy cannot reach its service and shows
+    # "not connected"), after an update when this download is newer.
     edit(win, ("pub fn is_installed() -> bool {\n", '''pub fn install_on_first_start() -> ResultType<()> {
-    let exe = std::env::current_exe()?;
-    let args = format!("--silent-install keep={}", get_current_pid());
-    let process = installer_shell::launch_elevated(&exe, &args, true)?;
-    process.wait()?;
-    if !is_installed() {
-        bail!("the installer ended without an installed app");
+    if !is_installed() || crate::ui_interface::is_installed_lower_version() {
+        if let Err(err) = install_and_wait() {
+            if !is_installed() {
+                return Err(err);
+            }
+            log::warn!("Not updated, opening the installed version: {err:#}");
+        }
+        if !is_installed() {
+            bail!("the installer ended without an installed app");
+        }
+        std::thread::sleep(std::time::Duration::from_secs(1));
     }
-    std::thread::sleep(std::time::Duration::from_secs(1));
     let (_, _, _, installed) = get_install_info();
     std::process::Command::new(installed).spawn()?;
     Ok(())
 }
 
+fn install_and_wait() -> ResultType<()> {
+    let args = format!("--silent-install keep={}", get_current_pid());
+    installer_shell::launch_elevated(&std::env::current_exe()?, &args, true)?.wait()?;
+    Ok(())
+}
+
 pub fn is_installed() -> bool {
 ''', 1))
+    # without this flag Windows shows its own error where installing is blocked, and the app waits behind it
+    edit("src/platform/windows/installer_shell.rs", (
+        "    info.lpVerb = PCWSTR(verb.as_ptr());\n",
+        "    if quiet {\n        info.fMask |= Shell::SEE_MASK_FLAG_NO_UI;\n    }\n    info.lpVerb = PCWSTR(verb.as_ptr());\n", 1), (
+        "    let parameters = wide_string(parameters);\n    let mut info",
+        "    let quiet = parameters.contains(\" keep=\");\n    let parameters = wide_string(parameters);\n    let mut info", 1))
     edit_fn(win, "fn get_before_uninstall(", (
         '        format!(" /FI \\"PID ne {}\\"", get_current_pid())\n',
         '        let waiting = std::env::args()\n'
@@ -142,7 +160,7 @@ pub fn is_installed() -> bool {
     if std::env::args().len() == 1
         && std::env::var_os("LJPC_INSTALL_ASKED").is_none()
         && !config::is_disable_installation()
-        && !crate::platform::is_installed()
+        && !crate::platform::is_cur_exe_the_installed()
     {
         // inherited by every process started from here, so the question comes once
         std::env::set_var("LJPC_INSTALL_ASKED", "1");
