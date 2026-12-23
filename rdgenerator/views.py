@@ -17,6 +17,7 @@ from django.db.models import Q
 from .forms import GenerateForm, HEX_COLOR_RE
 from .advanced_keys import ADVANCED_KEYS
 from .models import GithubRun
+from .versions import latest_release_version
 from PIL import Image
 from urllib.parse import quote
 
@@ -74,7 +75,7 @@ def generate_custom_client(params, full_url):
     user_secret = params.get('sh_secret_field', '')
     selfhosted = (_settings.SH_SECRET == user_secret)
     platform = params.get('platform', 'windows')
-    version = params.get('version', '1.5.3')
+    version = params.get('version') or latest_release_version()
     app_version = params.get('app_version', '')
     # app_version overrides the version string embedded in the built client
     # without changing the git tag that version selects. If left empty, the
@@ -148,6 +149,7 @@ def generate_custom_client(params, full_url):
     enableBlockingInput = params.get('enableBlockingInput', True)
     enableRemoteModi = params.get('enableRemoteModi', False)
     removeWallpaper = params.get('removeWallpaper', True)
+    allowDrmCapture = params.get('allowDrmCapture', False)
     defaultManual = params.get('defaultManual', '')
     overrideManual = params.get('overrideManual', '')
     enablePrinter = params.get('enablePrinter', True)
@@ -281,6 +283,11 @@ def generate_custom_client(params, full_url):
     override['approve-mode'] = 'password' if effective_hidecm else passApproveMode
     override['allow-hide-cm'] = 'Y' if effective_hidecm else 'N'
     override['allow-remove-wallpaper'] = 'Y' if removeWallpaper else 'N'
+    # Wayland DRM capture is compiled into 1.5.4+ Linux builds and stays off at
+    # runtime until allow-drm-capture is on.  override-settings also applies to
+    # machines that already saved a config with the option off.
+    if allowDrmCapture:
+        override['allow-drm-capture'] = 'Y'
     override['enable-remote-printer'] = 'Y' if enablePrinter else 'N'
     override['enable-camera'] = 'Y' if enableCamera else 'N'
     override['enable-terminal'] = 'Y' if enableTerminal else 'N'
@@ -527,7 +534,6 @@ def _expected_files_for_platform(filename, platform):
     elif platform == 'linux':
         return [
             f"{filename}-x86_64.deb",
-            f"{filename}-unattended-wayland-x86_64.deb",
             f"{filename}-x86_64.rpm",
             f"{filename}-suse-x86_64.rpm",
             f"{filename}-x86_64.pkg.tar.zst",
