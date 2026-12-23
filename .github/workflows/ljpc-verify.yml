@@ -613,7 +613,9 @@ jobs:
           if ($env:MODE -eq 'first-start-over-live') {
             # a customer who installed the old version earlier
             Invoke-WebRequest -Uri "$env:BASE_URL/ljpc-hulp-op-afstand-windows-oud-live.exe" -OutFile C:\t\oud.exe
-            Start-Process C:\t\oud.exe -ArgumentList '--silent-install' -Wait
+            # not -Wait: that also waits for the tray icon, which keeps running
+            $p = Start-Process C:\t\oud.exe -ArgumentList '--silent-install' -PassThru
+            if (-not $p.WaitForExit(300000)) { throw 'the old version did not install' }
             Start-Sleep -Seconds 40
             InstallState
           }
